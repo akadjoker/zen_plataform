@@ -22,6 +22,11 @@ add_fake_test(test_app_run)
 add_fake_test(test_gestures)
 add_fake_test(test_log)
 add_fake_test(test_events)
+# EVENT_SELECTION_LOST and clipboard_owns over the fake backend's clipboard
+target_sources(test_events PRIVATE ${CMAKE_SOURCE_DIR}/src/clipboard.c ${CMAKE_SOURCE_DIR}/src/png.c ${CMAKE_SOURCE_DIR}/src/draw2d.c)
+if(NOT WIN32)
+    target_link_libraries(test_events PRIVATE m)
+endif()
 add_fake_test(test_core_edge)
 # the web backend's key rules (src/web_key_rules.h has nothing of Emscripten in it), run on the host
 add_executable(test_web_keys test_web_keys.c)

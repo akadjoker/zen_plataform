@@ -110,3 +110,8 @@ const char *clipboard_get_primary(void)
     }
     return g_primary ? g_primary : "";
 }
+
+bool clipboard_owns(SelectionKind which)
+{
+    return core_platform_ready() && backend_selection_owned((int)which);
+}

@@ -626,6 +626,10 @@ bool core_platform_ready(void)
     return g_ready;
 }
 
+/* the selection losses (see core_selection_lost): what a new window starts from */
+static unsigned g_sel_lost[2];  /* losses so far, per SelectionKind */
+static unsigned g_sel_lost_all; /* their sum: what a window compares with, one load per frame */
+
 PlatformWindow *window_create(const WindowConfig *cfg)
 {
     if (!cfg)
@@ -657,6 +661,9 @@ PlatformWindow *window_create(const WindowConfig *cfg)
         w->cfg.monitor = under >= 0 ? under : MONITOR_CURRENT;
     }
     w->core.owner = w;
+    for (int k = 0; k < 2; k++)
+        w->core.in.sel_lost_seen[k] = g_sel_lost[k]; /* a loss from before the window existed is not its news */
+    w->core.in.sel_lost_total = g_sel_lost_all;
     gesture_state_init(&w->core.in.gesture);
     if (cfg->width > 0 && cfg->height > 0)
     {
@@ -766,6 +773,29 @@ static void device_events(Core *core)
     }
 }
 
+/* ---- the selection lost to another program (clipboard.c asks, the backends tell) ---- */
+
+void core_selection_lost(int which)
+{
+    if (which < 0 || which > 1)
+        return;
+    g_sel_lost[which]++;
+    g_sel_lost_all++;
+}
+
+static void selection_events(Core *core)
+{
+    InputState *s = &core->in;
+    for (int k = 0; k < 2; k++)
+        while (s->sel_lost_seen[k] != g_sel_lost[k])
+        {
+            s->sel_lost_seen[k]++;
+            Event e = {.type = EVENT_SELECTION_LOST};
+            e.data.selection.which = k;
+            core_push_event(core, &e);
+        }
+}
+
 void window_begin_frame(PlatformWindow *w)
 {
     if (!w)
@@ -794,6 +824,11 @@ void window_begin_frame(PlatformWindow *w)
     gesture_update(&s->gesture, time_seconds());
     g_depth++;
     backend_pump_events(w->b, &w->core);
+    if (s->sel_lost_total != g_sel_lost_all)
+    {
+        selection_events(&w->core);
+        s->sel_lost_total = g_sel_lost_all;
+    }
 
     if (s->close_request)
     {

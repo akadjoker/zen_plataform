@@ -66,6 +66,7 @@ typedef struct
        generation), so connect and disconnect events are per window */
     unsigned pad_seen[GAMEPAD_MAX], joy_seen[JOYSTICK_MAX]; /* 0 = not seen, else generation */
     unsigned dev_epoch; /* gamepad_internal_epoch when the slots were last compared with those */
+    unsigned sel_lost_seen[2], sel_lost_total; /* the selection losses this window has been told about (core_selection_lost), per SelectionKind */
     /* Real touches on a desktop (XInput2, WM_TOUCH). The first finger also drives the
        mouse, and while any finger is down the system's own mouse events for it are
        dropped, so a touch is never delivered twice. */
@@ -108,6 +109,10 @@ bool core_platform_ready(void);
 void core_scope_enter(void);
 void core_scope_leave(void);
 int core_window_count(void);
+
+/* A backend says that another program took the selection `which` (a SelectionKind) from this one. Every window gets an
+   EVENT_SELECTION_LOST for it at its next window_begin_frame (a window created later is not told). Main thread. */
+void core_selection_lost(int which);
 
 /* Backend -> core. core_push_event fills the state arrays and the per-frame
    event list in one call; core_push_char only touches the text queue. */

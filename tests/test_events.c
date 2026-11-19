@@ -959,6 +959,71 @@ static void test_fake_fidelity(PlatformWindow *w)
     CHECK(ww == 640 && hh == 480 && fw == 1280 && fh == 960);
 }
 
+/* EVENT_SELECTION_LOST and clipboard_owns (the fake backend plays the other program with fake_selection_taken) */
+static int lost_count(PlatformWindow *w, int which)
+{
+    int n = 0;
+    window_begin_frame(w);
+    Event e;
+    while (poll_event(w, &e))
+        n += e.type == EVENT_SELECTION_LOST && e.data.selection.which == which;
+    return n;
+}
+
+static void test_selection_lost(PlatformWindow *w)
+{
+    clipboard_set(NULL);
+    clipboard_set_primary(NULL);
+    CHECK(!clipboard_owns(SELECTION_CLIPBOARD) && !clipboard_owns(SELECTION_PRIMARY));
+    (void)lost_count(w, 0);
+
+    /* nothing owned: another program taking the selection is no loss */
+    fake_selection_taken(SELECTION_CLIPBOARD);
+    CHECK(lost_count(w, SELECTION_CLIPBOARD) == 0);
+
+    clipboard_set("mine");
+    clipboard_set_primary("selected");
+    CHECK(clipboard_owns(SELECTION_CLIPBOARD) && clipboard_owns(SELECTION_PRIMARY));
+    CHECK(lost_count(w, SELECTION_CLIPBOARD) == 0 && lost_count(w, SELECTION_PRIMARY) == 0);
+
+    /* replacing it, and giving it up, are not losses */
+    clipboard_set("mine again");
+    clipboard_set_primary(NULL);
+    CHECK(!clipboard_owns(SELECTION_PRIMARY) && clipboard_owns(SELECTION_CLIPBOARD));
+    CHECK(lost_count(w, SELECTION_CLIPBOARD) == 0 && lost_count(w, SELECTION_PRIMARY) == 0);
+
+    /* taken: one event, for the kind that was taken, and the content is gone */
+    fake_selection_taken(SELECTION_CLIPBOARD);
+    CHECK(!clipboard_owns(SELECTION_CLIPBOARD));
+    CHECK(strcmp(clipboard_get(), "") == 0);
+    CHECK(lost_count(w, SELECTION_CLIPBOARD) == 1);
+    CHECK(lost_count(w, SELECTION_CLIPBOARD) == 0);
+
+    /* the primary selection apart from the clipboard, two windows each told once, a window made afterwards not told */
+    clipboard_set("clip");
+    clipboard_set_primary("prim");
+    PlatformWindow *w2 = make();
+    CHECK(w2 != NULL);
+    fake_selection_taken(SELECTION_PRIMARY);
+    CHECK(clipboard_owns(SELECTION_CLIPBOARD) && !clipboard_owns(SELECTION_PRIMARY));
+    PlatformWindow *w3 = make(); /* made after the loss */
+    CHECK(lost_count(w, SELECTION_PRIMARY) == 1 && lost_count(w2, SELECTION_PRIMARY) == 1 && lost_count(w3, SELECTION_PRIMARY) == 0);
+    CHECK(lost_count(w, SELECTION_CLIPBOARD) == 0);
+    window_destroy(w3);
+    window_destroy(w2);
+
+    /* two losses between frames are two events */
+    clipboard_set("one");
+    fake_selection_taken(SELECTION_CLIPBOARD);
+    clipboard_set("two");
+    fake_selection_taken(SELECTION_CLIPBOARD);
+    CHECK(lost_count(w, SELECTION_CLIPBOARD) == 2);
+
+    /* bad values and a platform that is not up */
+    CHECK(!clipboard_owns((SelectionKind)7) && !clipboard_owns((SelectionKind)-1));
+    clipboard_set(NULL);
+}
+
 int main(void)
 {
     if (!platform_init())
@@ -982,6 +1047,7 @@ int main(void)
     test_real_touch(w);
     test_text_input(w);
     test_fake_fidelity(w);
+    test_selection_lost(w);
     window_destroy(w);
     test_window_features();
     platform_shutdown();
