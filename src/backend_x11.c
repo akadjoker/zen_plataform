@@ -2733,7 +2733,14 @@ static inline bool handle_global_event(XEvent *ev)
            program took it); the server says who owns it now, and what was just set stays. */
         ClipSel *lost = clip_sel_of(ev->xselectionclear.selection);
         if (lost && XGetSelectionOwner(g.dpy, lost->atom) != g.helper)
+        {
+            /* only what we still offered is a loss: the program that gave the selection up (clip_set with nothing) has
+               freed its entries already, and its own message arrives here late */
+            const bool offered = lost->clip_count > 0;
             clip_free_entries(lost);
+            if (offered)
+                core_selection_lost((int)(lost - g.sel)); /* SEL_CLIPBOARD and SEL_PRIMARY are SELECTION_CLIPBOARD and SELECTION_PRIMARY */
+        }
         return true;
     }
     return ev->type == PropertyNotify && clip_incr_property_event(&ev->xproperty);
@@ -3773,6 +3780,12 @@ bool backend_clipboard_has(const char *mime)
 void *backend_clipboard_get(const char *mime, size_t *size)
 {
     return clip_get(&g.sel[SEL_CLIPBOARD], mime, size);
+}
+
+/* Ours while there are entries to serve: the SelectionClear of another program's takeover frees them (handle_global_event). */
+bool backend_selection_owned(int which)
+{
+    return which >= 0 && which < SEL_COUNT && g.sel[which].clip_count > 0;
 }
 
 /* PRIMARY: the text that is selected, pasted by the middle button. Always there on X11. */
