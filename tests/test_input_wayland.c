@@ -58,6 +58,12 @@ typedef struct
     uint32_t shown_pixel;
 } Surface;
 
+typedef struct
+{
+    struct wl_resource *res;
+    struct wl_client *client;
+} DDevice;
+
 static struct
 {
     struct wl_display *display;
@@ -81,6 +87,20 @@ static struct
     struct wl_resource *cursor_surface;
 
     uint32_t enter_serial;
+
+    /* the data device (the CLIPBOARD): see "the data device" below. main_client is the client of the library (the one that
+       bound wl_compositor); kb_focus is whether it has the keyboard focus. */
+    bool d_advertise;
+    struct wl_client *main_client;
+    bool kb_focus;
+    DDevice d_dev[8];
+    int d_dev_n;
+    struct wl_resource *d_source;      /* the selection, or NULL */
+    struct wl_client *d_source_client; /* whose it is */
+    int d_sets, d_clears, d_ignored, d_receives, d_source_gone;
+    uint32_t d_serial;
+    int d_reject; /* what a set from a client without the focus gets: 1 nothing, 2 the source is cancelled */
+    char d_mime[128];
 #ifdef ZEN_WL_PRIMARY
     /* the primary selection: the compositor is the other program. p_text is what it offers as the selection of "another
        client"; what the client offers comes back by the pipe p_fetch asks for. p_lock guards what the test thread reads. */
@@ -135,6 +155,11 @@ enum
     CMD_PRIMARY_DROP,  /* the selection has no owner */
     CMD_PRIMARY_FETCH, /* read what the client offers, through a pipe */
     CMD_PRIMARY_RELEASE, /* close the pipe a stalling offer held */
+    CMD_DD_OFFER,        /* another program takes the CLIPBOARD, hostile: a = bit set over dd_types, b = how it answers, c = size */
+    CMD_DD_DROP,         /* the CLIPBOARD has no owner */
+    CMD_DD_FETCH,        /* read a type of what the client offers (a = index in dd_types), the bytes thrown away */
+    CMD_DD_CANCEL,       /* cancel the client's source */
+    CMD_DD_RELEASE,      /* close the pipes a stalling offer held */
     CMD_QUIT
 };
 
@@ -280,6 +305,8 @@ static const struct wl_compositor_interface compositor_impl = {
 
 static void compositor_bind(struct wl_client *c, void *data, uint32_t version, uint32_t id)
 {
+    if (!S.main_client)
+        S.main_client = c;
     (void)data;
     struct wl_resource *r = wl_resource_create(c, &wl_compositor_interface, (int)version, id);
     wl_resource_set_implementation(r, &compositor_impl, NULL, NULL);
@@ -729,6 +756,344 @@ static void primary_cmd(const Cmd *c)
 }
 #endif
 
+/* ---- the data device (the CLIPBOARD): the compositor relays the selection between its clients ---- */
+
+/* What a real compositor does with wl_data_device, enough to put the library's client and a second one (tests/wl_peer.h)
+   face to face: a source is the selection of one client, every other client with a device (and the keyboard focus: the library
+   client has it between CMD_KB_ENTER and CMD_KB_LEAVE, the peer always) is sent an offer of it, and a receive on the offer is
+   forwarded to the source as a send with the pipe. The request that sets the selection is taken only from a client with the
+   focus and a serial the compositor has issued (S.d_reject picks what happens to the others: 1 ignored, 2 the source is
+   cancelled), as the compositors do. */
+
+#define DD_DEVS 8
+#define DD_MIMES 32
+
+typedef struct
+{
+    struct wl_resource *res;
+    char *mimes[DD_MIMES];
+    int n;
+} DSource;
+
+typedef struct
+{
+    struct wl_resource *source; /* NULL once the source is gone */
+    struct wl_listener gone;
+    bool foreign; /* made by the script (CMD_DD_OFFER), not from a source: the compositor answers a receive itself */
+    int mode, size;
+} DOffer;
+
+/* the types a script offers or asks for: text of every name, an image, a list of files, a custom one, and three that are
+   not what they should be (an empty name, a name too long to carry, a text in a charset that is not read) */
+static const char *dd_types[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING", "image/png",
+                                 "text/uri-list", "application/x-fuzz", "", NULL, "text/plain;charset=iso-8859-1"};
+#define DD_TYPES 11
+static char dd_long_name[301];
+static int dd_held[4] = {-1, -1, -1, -1};
+
+static void dd_unused(void) {}
+
+static void dsource_offer_req(struct wl_client *c, struct wl_resource *r, const char *mime)
+{
+    (void)c;
+    DSource *s = wl_resource_get_user_data(r);
+    if (s->n < DD_MIMES)
+        s->mimes[s->n++] = strdup(mime);
+}
+
+static void dsource_gone(struct wl_resource *r)
+{
+    DSource *s = wl_resource_get_user_data(r);
+    if (S.d_source == r)
+    {
+        S.d_source = NULL;
+        S.d_source_gone++;
+        for (int i = 0; i < S.d_dev_n; i++)
+            if (!(S.d_dev[i].client == S.main_client && !S.kb_focus))
+                wl_data_device_send_selection(S.d_dev[i].res, NULL);
+    }
+    for (int i = 0; i < s->n; i++)
+        free(s->mimes[i]);
+    free(s);
+}
+
+static const struct wl_data_source_interface dsource_impl = {
+    .offer = dsource_offer_req,
+    .destroy = release_req,
+    .set_actions = (void *)dd_unused,
+};
+
+/* what a script's own offer answers: all of `size` bytes, half and a close, nothing and no close, or a close at once */
+static void dd_foreign_answer(const DOffer *o, int fd)
+{
+    static const int sizes[] = {0, 1, 100, 4096, 60000};
+    size_t n = (size_t)sizes[(unsigned)o->size % 5];
+    if (o->mode == 3)
+    {
+        close(fd);
+        return;
+    }
+    if (o->mode == 2)
+    {
+        for (int i = 0; i < 4; i++)
+            if (dd_held[i] < 0)
+            {
+                dd_held[i] = fd; /* never written, never closed, until the script lets go */
+                return;
+            }
+        close(fd);
+        return;
+    }
+    if (o->mode == 1)
+        n /= 2;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    uint8_t buf[60000];
+    for (size_t i = 0; i < n; i++)
+        buf[i] = o->mode == 4 ? (uint8_t)"\x89PNG\r\n\x1a\n"[i % 8] : (uint8_t)('a' + i % 26);
+    if (n && write(fd, buf, n) < 0)
+        n = 0; /* the pipe is full or the reader is gone: what the script wanted is given up */
+    close(fd);
+}
+
+static void doffer_receive(struct wl_client *c, struct wl_resource *r, const char *mime, int32_t fd)
+{
+    (void)c;
+    DOffer *o = wl_resource_get_user_data(r);
+    S.d_receives++;
+    snprintf(S.d_mime, sizeof S.d_mime, "%s", mime);
+    if (o->foreign)
+    {
+        dd_foreign_answer(o, fd);
+        return;
+    }
+    if (o->source)
+        wl_data_source_send_send(o->source, mime, fd);
+    close(fd);
+}
+
+static void doffer_resource_gone(struct wl_resource *r)
+{
+    DOffer *o = wl_resource_get_user_data(r);
+    if (o->source)
+        wl_list_remove(&o->gone.link);
+    free(o);
+}
+
+static void doffer_source_gone(struct wl_listener *l, void *data)
+{
+    (void)data;
+    DOffer *o = wl_container_of(l, o, gone);
+    o->source = NULL;
+}
+
+static const struct wl_data_offer_interface doffer_impl = {
+    .accept = (void *)dd_unused,
+    .receive = doffer_receive,
+    .destroy = release_req,
+    .finish = (void *)dd_unused,
+    .set_actions = (void *)dd_unused,
+};
+
+/* an offer of the selection for one client, its types listed, then the selection event */
+static void dd_send_selection(DDevice *d)
+{
+    if (d->client == S.main_client && !S.kb_focus)
+        return; /* only the client with the keyboard focus is told */
+    if (!S.d_source)
+    {
+        wl_data_device_send_selection(d->res, NULL);
+        return;
+    }
+    DSource *s = wl_resource_get_user_data(S.d_source);
+    struct wl_resource *offer = wl_resource_create(d->client, &wl_data_offer_interface, wl_resource_get_version(d->res), 0);
+    DOffer *o = calloc(1, sizeof *o);
+    o->source = S.d_source;
+    o->gone.notify = doffer_source_gone;
+    wl_resource_add_destroy_listener(S.d_source, &o->gone);
+    wl_resource_set_implementation(offer, &doffer_impl, o, doffer_resource_gone);
+    wl_data_device_send_data_offer(d->res, offer);
+    for (int i = 0; i < s->n; i++)
+        wl_data_offer_send_offer(offer, s->mimes[i]);
+    wl_data_device_send_selection(d->res, offer);
+}
+
+static void dd_broadcast(void)
+{
+    for (int i = 0; i < S.d_dev_n; i++)
+        dd_send_selection(&S.d_dev[i]);
+}
+
+/* a read the script asked of the client's source: the bytes are read as they come and dropped */
+typedef struct
+{
+    struct wl_event_source *src;
+} DDrain;
+
+static int dd_drain(int fd, uint32_t mask, void *data)
+{
+    (void)mask;
+    DDrain *d = data;
+    char buf[65536];
+    for (;;)
+    {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n > 0)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EINTR))
+            return 0;
+        break;
+    }
+    wl_event_source_remove(d->src);
+    free(d);
+    close(fd);
+    return 0;
+}
+
+static void dd_cmd(const Cmd *c)
+{
+    DDevice *main_dev = NULL;
+    for (int i = 0; i < S.d_dev_n; i++)
+        if (S.d_dev[i].client == S.main_client)
+            main_dev = &S.d_dev[i];
+    switch (c->type)
+    {
+    case CMD_DD_OFFER:
+        if (main_dev)
+        {
+            if (S.d_source && S.d_source_client == S.main_client)
+            {
+                struct wl_resource *old = S.d_source;
+                S.d_source = NULL;
+                wl_data_source_send_cancelled(old); /* the new owner takes it from the client's source */
+            }
+            else
+                S.d_source = NULL;
+            if (!dd_long_name[0])
+                memset(dd_long_name, 'n', sizeof dd_long_name - 1);
+            struct wl_resource *offer =
+                wl_resource_create(main_dev->client, &wl_data_offer_interface, wl_resource_get_version(main_dev->res), 0);
+            DOffer *o = calloc(1, sizeof *o);
+            o->foreign = true;
+            o->mode = c->b;
+            o->size = c->c;
+            wl_resource_set_implementation(offer, &doffer_impl, o, doffer_resource_gone);
+            wl_data_device_send_data_offer(main_dev->res, offer);
+            for (int i = 0; i < DD_TYPES; i++)
+                if (c->a & (1 << i))
+                    wl_data_offer_send_offer(offer, dd_types[i] ? dd_types[i] : dd_long_name);
+            wl_data_device_send_selection(main_dev->res, offer);
+        }
+        break;
+    case CMD_DD_DROP:
+        if (main_dev)
+            wl_data_device_send_selection(main_dev->res, NULL);
+        break;
+    case CMD_DD_FETCH:
+        if (S.d_source && S.d_source_client == S.main_client)
+        {
+            int fds[2];
+            if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0)
+                break;
+            const char *mime = dd_types[(unsigned)c->a % DD_TYPES];
+            DDrain *d = calloc(1, sizeof *d);
+            d->src = wl_event_loop_add_fd(wl_display_get_event_loop(S.display), fds[0], WL_EVENT_READABLE, dd_drain, d);
+            wl_data_source_send_send(S.d_source, mime ? mime : dd_long_name, fds[1]);
+            close(fds[1]);
+        }
+        break;
+    case CMD_DD_CANCEL:
+        if (S.d_source && S.d_source_client == S.main_client)
+        {
+            struct wl_resource *old = S.d_source;
+            S.d_source = NULL;
+            wl_data_source_send_cancelled(old);
+        }
+        break;
+    case CMD_DD_RELEASE:
+        for (int i = 0; i < 4; i++)
+        {
+            if (dd_held[i] >= 0)
+                close(dd_held[i]);
+            dd_held[i] = -1;
+        }
+        break;
+    }
+}
+
+static void ddevice_set_selection(struct wl_client *c, struct wl_resource *r, struct wl_resource *source, uint32_t serial)
+{
+    (void)r;
+    S.d_serial = serial;
+    bool ok = true;
+    if (c == S.main_client)
+        ok = S.kb_focus && serial != 0 && serial <= S.serial;
+    if (!ok)
+    {
+        S.d_ignored++;
+        if (S.d_reject == 2 && source)
+            wl_data_source_send_cancelled(source);
+        return;
+    }
+    if (S.d_source && S.d_source != source)
+    {
+        struct wl_resource *old = S.d_source;
+        S.d_source = NULL; /* so that the destroy of the old one, if the client does it at once, is not a second change */
+        wl_data_source_send_cancelled(old);
+    }
+    S.d_source = source;
+    S.d_source_client = source ? c : NULL;
+    if (source)
+        S.d_sets++;
+    else
+        S.d_clears++;
+    dd_broadcast();
+}
+
+static void ddevice_gone(struct wl_resource *r)
+{
+    for (int i = 0; i < S.d_dev_n; i++)
+        if (S.d_dev[i].res == r)
+            S.d_dev[i] = S.d_dev[--S.d_dev_n];
+}
+
+static const struct wl_data_device_interface ddevice_impl = {
+    .start_drag = (void *)dd_unused,
+    .set_selection = ddevice_set_selection,
+    .release = release_req,
+};
+
+static void ddmanager_create_source(struct wl_client *c, struct wl_resource *r, uint32_t id)
+{
+    struct wl_resource *src = wl_resource_create(c, &wl_data_source_interface, wl_resource_get_version(r), id);
+    DSource *s = calloc(1, sizeof *s);
+    s->res = src;
+    wl_resource_set_implementation(src, &dsource_impl, s, dsource_gone);
+}
+
+static void ddmanager_get_device(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *seat)
+{
+    (void)seat;
+    struct wl_resource *dev = wl_resource_create(c, &wl_data_device_interface, wl_resource_get_version(r), id);
+    wl_resource_set_implementation(dev, &ddevice_impl, NULL, ddevice_gone);
+    if (S.d_dev_n < DD_DEVS)
+    {
+        S.d_dev[S.d_dev_n++] = (DDevice){dev, c};
+        dd_send_selection(&S.d_dev[S.d_dev_n - 1]); /* what is selected now, as a compositor tells a device that is new */
+    }
+}
+
+static const struct wl_data_device_manager_interface ddmanager_impl = {
+    .create_data_source = ddmanager_create_source,
+    .get_data_device = ddmanager_get_device,
+};
+
+static void ddmanager_bind(struct wl_client *c, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    struct wl_resource *r = wl_resource_create(c, &wl_data_device_manager_interface, (int)version, id);
+    wl_resource_set_implementation(r, &ddmanager_impl, NULL, NULL);
+}
+
 /* ---- the script ---- */
 
 static void run_cmd(const Cmd *c)
@@ -747,11 +1112,18 @@ static void run_cmd(const Cmd *c)
             wl_keyboard_send_enter(S.keyboard, ++S.serial, S.surface->res, &none);
             wl_array_release(&none);
             send_mods();
+            S.kb_focus = true;
+            for (int i = 0; i < S.d_dev_n; i++)
+                if (S.d_dev[i].client == S.main_client)
+                    dd_send_selection(&S.d_dev[i]); /* the selection reaches the client that gets the focus */
         }
         break;
     case CMD_KB_LEAVE:
         if (S.keyboard && S.surface)
+        {
             wl_keyboard_send_leave(S.keyboard, ++S.serial, S.surface->res);
+            S.kb_focus = false;
+        }
         break;
     case CMD_KEY:
         if (S.keyboard && S.state)
@@ -815,6 +1187,13 @@ static void run_cmd(const Cmd *c)
                                                          wl_fixed_from_int(c->b));
         break;
 #endif
+    case CMD_DD_OFFER:
+    case CMD_DD_DROP:
+    case CMD_DD_FETCH:
+    case CMD_DD_CANCEL:
+    case CMD_DD_RELEASE:
+        dd_cmd(c);
+        break;
 #ifdef ZEN_WL_PRIMARY
     case CMD_PRIMARY_OFFER:
     case CMD_PRIMARY_DROP:
@@ -885,6 +1264,8 @@ static bool start_compositor(void)
     wl_global_create(S.display, &wl_compositor_interface, 4, NULL, compositor_bind);
     wl_global_create(S.display, &xdg_wm_base_interface, 5, NULL, wm_base_bind);
     wl_global_create(S.display, &wl_seat_interface, 8, NULL, seat_bind);
+    if (S.d_advertise)
+        wl_global_create(S.display, &wl_data_device_manager_interface, 3, NULL, ddmanager_bind);
 #ifdef ZEN_WL_POINTER_LOCK
     wl_global_create(S.display, &zwp_pointer_constraints_v1_interface, 1, NULL, constraints_bind);
     wl_global_create(S.display, &zwp_relative_pointer_manager_v1_interface, 1, NULL, manager_bind);
@@ -975,6 +1356,9 @@ static void frame(PlatformWindow *w)
         case EVENT_WINDOW_FB_RESIZE:
             r->w = e.data.resize.w;
             r->h = e.data.resize.h;
+            break;
+        case EVENT_SELECTION_LOST:
+            r->w = e.data.selection.which;
             break;
         default:
             break;
@@ -1822,6 +2206,7 @@ static void test_primary_unsupported(void)
 
 int main(int argc, char **argv)
 {
+    S.d_advertise = true;
 #ifdef ZEN_WL_PRIMARY
     S.p_advertise = !(argc > 1 && strcmp(argv[1], "noprimary") == 0);
 #else

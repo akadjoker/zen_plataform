@@ -12,6 +12,7 @@
 #include "backend.h"
 #include "error_internal.h"
 #include "gamepad_internal.h"
+#include "mime_util.h"
 
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -35,10 +36,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -70,25 +73,73 @@ typedef struct DecorPart
     int part;
 } DecorPart;
 
-/* ---- the primary selection (zwp_primary_selection_unstable_v1): text, what the user has selected ---- */
+/* ---- the selections: CLIPBOARD (wl_data_device) and PRIMARY (zwp_primary_selection_unstable_v1) ----
+ * The two protocols have the same shape (a device per seat, a source we make, an offer another program makes, a pipe for the
+ * data) and one implementation serves both, the selection being a number (WSEL_*); the few calls whose names differ are
+ * wrapped once (sel_*_proxy). See the section "the selections" below. */
 
-#ifdef ZEN_WL_PRIMARY
-/* what another program offers as the selection: the text type to ask for (the best one it listed) */
+enum
+{
+    WSEL_CLIPBOARD,
+    WSEL_PRIMARY,
+    WSEL_COUNT
+};
+
+#define WSEL_ITEMS_MAX 8   /* the representations of one content we offer (as on X11) */
+#define WSEL_MIMES_MAX 64  /* the types of an offer we remember */
+#define WSEL_MIME_LEN 255  /* longer type names are not ours to carry */
+#define WSEL_SEND_MAX 16   /* readers served at the same time */
+
+/* the bytes of one representation, shared by the source and by the transfers still writing it when the source goes */
+typedef struct WlBlob
+{
+    int refs;
+    size_t size;
+    uint8_t data[];
+} WlBlob;
+
 typedef struct
 {
-    struct zwp_primary_selection_offer_v1 *offer;
-    int best;          /* index into primary_mimes, -1 until a type we can read is listed */
-    double dead_until; /* ms: the source did not answer, it is not asked again before */
-} PrimaryOffer;
+    char *mime;
+    WlBlob *blob;
+    bool text; /* the CLIPBOARD_TEXT item: offered under every text name, and as Latin-1 for STRING */
+} WlItem;
 
-/* what we offer: the text and the source that carries it */
+/* what we offer: the source and the content behind it */
 typedef struct
 {
-    struct zwp_primary_selection_source_v1 *src;
-    char *text;
-    size_t len;
-} PrimarySource;
-#endif
+    void *proxy; /* wl_data_source or zwp_primary_selection_source_v1 */
+    int sel;
+    WlItem items[WSEL_ITEMS_MAX];
+    int n;
+} WlSource;
+
+/* what another program offers (or we do, as the compositor reports it back): the types it listed */
+typedef struct
+{
+    void *proxy; /* wl_data_offer or zwp_primary_selection_offer_v1 */
+    int sel;
+    char *mimes[WSEL_MIMES_MAX];
+    int n;
+    double dead_until; /* ms: the owner did not answer, it is not asked again before */
+} WlOffer;
+
+/* a reader's pipe being filled from the event loop, never from a blocking call */
+typedef struct
+{
+    int fd;
+    WlBlob *blob;
+    size_t off;
+    double deadline; /* ms */
+} WlSend;
+
+typedef struct
+{
+    void *device;
+    WlOffer *pending; /* a data_offer whose types are being listed, selected or not yet */
+    WlOffer *offer;   /* the selection of another program, or ours as the compositor reports it */
+    WlSource *own;    /* what we offer as the selection, while we own it */
+} WlSel;
 
 static struct
 {
@@ -110,13 +161,13 @@ static struct
     uint32_t serial; /* of the last key or button, which clipboard and move requests quote */
     uint32_t enter_serial; /* of the pointer's last enter, which a cursor request quotes */
 
+    struct wl_data_device_manager *data_manager;
 #ifdef ZEN_WL_PRIMARY
     struct zwp_primary_selection_device_manager_v1 *primary_manager;
-    struct zwp_primary_selection_device_v1 *primary_device;
-    PrimaryOffer *primary_pending; /* a data_offer whose types are being listed, selected or not yet */
-    PrimaryOffer *primary_offer;   /* the selection of another program, or ours as the compositor reports it */
-    PrimarySource *primary_own;    /* what we offer as the selection, while we own it */
 #endif
+    WlSel sel[WSEL_COUNT];
+    WlSend send[WSEL_SEND_MAX]; /* readers being served, see sel_send_service */
+    int send_n;
 
     struct wl_subcompositor *subcompositor;
 #ifdef ZEN_WL_XDG_DECORATION
@@ -152,10 +203,11 @@ static struct
 } g;
 
 static const struct wl_seat_listener seat_listener;
-#ifdef ZEN_WL_PRIMARY
-static void primary_try_device(void);
-static void primary_teardown(void);
-#endif
+static void sel_try_devices(void);
+static void sel_teardown(void);
+static void sel_send_service(void);
+static int sel_send_pollfds(struct pollfd *out, int max);
+static int64_t sel_send_next_ms(void);
 static void apply_cursor(BackendWindow *b);
 static void set_pointer_cursor(int shape, struct PlatformCursor *image, bool hidden);
 static void apply_limits(BackendWindow *b);
@@ -307,15 +359,18 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name, 
     {
         g.seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 8 ? version : 8);
         wl_seat_add_listener(g.seat, &seat_listener, NULL);
-#ifdef ZEN_WL_PRIMARY
-        primary_try_device();
-#endif
+        sel_try_devices();
+    }
+    else if (strcmp(iface, wl_data_device_manager_interface.name) == 0 && !g.data_manager)
+    {
+        g.data_manager = wl_registry_bind(reg, name, &wl_data_device_manager_interface, version < 3 ? version : 3);
+        sel_try_devices();
     }
 #ifdef ZEN_WL_PRIMARY
     else if (strcmp(iface, zwp_primary_selection_device_manager_v1_interface.name) == 0)
     {
         g.primary_manager = wl_registry_bind(reg, name, &zwp_primary_selection_device_manager_v1_interface, 1);
-        primary_try_device();
+        sel_try_devices();
     }
 #endif
 }
@@ -418,9 +473,7 @@ bool backend_init(void)
 
 void backend_shutdown(void)
 {
-#ifdef ZEN_WL_PRIMARY
-    primary_teardown();
-#endif
+    sel_teardown();
     if (g.egl)
         eglTerminate(g.egl);
     if (g.theme)
@@ -2631,7 +2684,7 @@ static bool wait_events(int64_t timeout_ns)
             if (left < 0)
                 left = 0;
         }
-        struct pollfd fds[2 + WAIT_PADS];
+        struct pollfd fds[2 + WAIT_PADS + WSEL_SEND_MAX];
         int pad_fds[WAIT_PADS], n = 0;
         fds[n++] = (struct pollfd){.fd = wl_display_get_fd(g.display), .events = (short)(POLLIN | (want_out ? POLLOUT : 0))};
         int wake = core_wake_fd();
@@ -2641,7 +2694,17 @@ static bool wait_events(int64_t timeout_ns)
         int pads = gamepad_wait_fds(pad_fds, WAIT_PADS);
         for (int i = 0; i < pads; i++)
             fds[n++] = (struct pollfd){.fd = pad_fds[i], .events = POLLIN};
-        int r = poll(fds, (nfds_t)n, (int)core_wait_ms(left));
+        const int pad_end = n;
+        int ms = (int)core_wait_ms(left);
+        if (g.send_n)
+        {
+            /* the readers of what we offer: woken when a pipe takes more, and for the deadline of the slowest */
+            n += sel_send_pollfds(fds + n, WSEL_SEND_MAX);
+            int64_t next = sel_send_next_ms();
+            if (next >= 0 && (ms < 0 || next < ms))
+                ms = (int)next;
+        }
+        int r = poll(fds, (nfds_t)n, ms);
         if (r < 0)
         {
             wl_display_cancel_read(g.display);
@@ -2652,11 +2715,13 @@ static bool wait_events(int64_t timeout_ns)
         else
             wl_display_cancel_read(g.display);
         wl_display_dispatch_pending(g.display);
+        if (g.send_n)
+            sel_send_service(); /* served here, as the pump does: a program that only waits is still a clipboard owner */
         if (r > 0)
         {
             bool woke = wake >= 0 && (fds[1].revents & POLLIN) && core_wake_take();
             bool pad = false;
-            for (int i = first_pad; i < n; i++)
+            for (int i = first_pad; i < pad_end; i++)
                 pad |= fds[i].revents != 0;
             if (woke || pad)
                 return true;
@@ -2685,6 +2750,8 @@ void backend_wake(void)
 void backend_pump_events(BackendWindow *b, Core *core)
 {
     dispatch(0);
+    if (g.send_n)
+        sel_send_service(); /* the readers of what we offer: a pipe that was full takes more */
 
     if (!g.lost && wl_display_get_error(g.display) != 0)
     {
@@ -3150,103 +3217,305 @@ void backend_set_text_input_rect(BackendWindow *b, int x, int y, int w, int h)
     (void)b; (void)x; (void)y; (void)w; (void)h;
 }
 
-bool backend_clipboard_set(const ClipboardItem *items, int count)
+/* ========================================================================== */
+/*  the selections: CLIPBOARD and PRIMARY                                     */
+/* ========================================================================== */
+
+/* What the protocols give a client, and what this code does with it.
+ *
+ *  - There is no hidden owner window as on X11: the selection belongs to a wl_data_source (a zwp_primary_selection_source_v1
+ *    for PRIMARY) that the client made, and a source is tied to the connection, not to a window. Destroying the window that
+ *    took part in the copy leaves the selection where it was; it goes when the connection does (platform_shutdown or the end
+ *    of the process). The protocols have nothing like a clipboard manager that could keep it after that: a program that
+ *    wants the text to outlive it has to hand it to one of the optional manager protocols (wlr-data-control,
+ *    ext-data-control) or to a helper such as wl-clipboard, and the library does neither.
+ *  - A selection is taken with the serial of a recent input event of this client (g.serial: the last key, button or focus
+ *    change), and a compositor takes it only for the client whose surface has the keyboard focus. When it does not, it
+ *    ignores the request (GNOME) or sends `cancelled` to the source at once (wlroots, KDE); the call has returned true by
+ *    then, because the protocol has no answer to a request. The platform keeps its own copy and answers reads of it as the
+ *    owner does, so the program sees its text; another program does not.
+ *  - What another program offers reaches only a client with the keyboard focus (the compositor sends `selection` when the
+ *    focus arrives). A program that never had the focus reads nothing.
+ *  - A read is the other program writing into a pipe, and the end of the data is the pipe closing: nothing tells a text
+ *    that was cut short (the owner died) from one that was whole. A PNG that was cut fails to decode, which is the check.
+ *  - What we write is written from the event loop, in pipes that never block (sel_send_service), so a reader that stops
+ *    reading holds nobody up: its transfer is dropped after a deadline.
+ *  - The types: text goes out under text/plain;charset=utf-8, text/plain, UTF8_STRING, TEXT (UTF-8 all) and STRING
+ *    (Latin-1, with ? for what does not fit); it comes in from the first of these an owner lists. Any other type goes out
+ *    and comes in under its own name.
+ */
+
+static const char *const text_mimes[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"};
+#define TEXT_MIME_COUNT 5
+#define TEXT_STRING 4                   /* the Latin-1 one */
+static const char *const text_read_order[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"};
+#define SEL_READ_LIMIT (512u << 20)     /* a bigger content is refused (the same limit as X11's) */
+#define SEL_STEP_MS 1000                /* wait for the owner, per step */
+#define SEL_BASE_MS 10000               /* the whole transfer: this and 4 ms for every KB that has arrived */
+#define SEL_DEAD_MS 10000               /* how long an owner that did not answer is not asked again */
+
+/* ---- the calls whose names differ between the two protocols ---- */
+
+static void *sel_create_source_proxy(int sel)
 {
-    (void)items; (void)count;
-    return false;
+    if (sel == WSEL_CLIPBOARD)
+        return g.data_manager ? (void *)wl_data_device_manager_create_data_source(g.data_manager) : NULL;
+#ifdef ZEN_WL_PRIMARY
+    return g.primary_manager ? (void *)zwp_primary_selection_device_manager_v1_create_source(g.primary_manager) : NULL;
+#else
+    return NULL;
+#endif
 }
 
-bool backend_clipboard_has(const char *mime)
+static void sel_source_offer_proxy(int sel, void *src, const char *mime)
 {
-    (void)mime;
-    return false;
+    if (sel == WSEL_CLIPBOARD)
+        wl_data_source_offer(src, mime);
+#ifdef ZEN_WL_PRIMARY
+    else
+        zwp_primary_selection_source_v1_offer(src, mime);
+#endif
 }
 
-void *backend_clipboard_get(const char *mime, size_t *size)
+static void sel_source_destroy_proxy(int sel, void *src)
 {
-    (void)mime;
+    if (sel == WSEL_CLIPBOARD)
+        wl_data_source_destroy(src);
+#ifdef ZEN_WL_PRIMARY
+    else
+        zwp_primary_selection_source_v1_destroy(src);
+#endif
+}
+
+static void sel_set_selection_proxy(int sel, void *src, uint32_t serial)
+{
+    if (sel == WSEL_CLIPBOARD)
+        wl_data_device_set_selection(g.sel[sel].device, src, serial);
+#ifdef ZEN_WL_PRIMARY
+    else
+        zwp_primary_selection_device_v1_set_selection(g.sel[sel].device, src, serial);
+#endif
+}
+
+static void sel_offer_receive_proxy(int sel, void *offer, const char *mime, int fd)
+{
+    if (sel == WSEL_CLIPBOARD)
+        wl_data_offer_receive(offer, mime, fd);
+#ifdef ZEN_WL_PRIMARY
+    else
+        zwp_primary_selection_offer_v1_receive(offer, mime, fd);
+#endif
+}
+
+static void sel_offer_destroy_proxy(int sel, void *offer)
+{
+    if (sel == WSEL_CLIPBOARD)
+        wl_data_offer_destroy(offer);
+#ifdef ZEN_WL_PRIMARY
+    else
+        zwp_primary_selection_offer_v1_destroy(offer);
+#endif
+}
+
+/* ---- content ---- */
+
+static WlBlob *blob_new(const void *data, size_t size)
+{
+    WlBlob *b = malloc(sizeof *b + size + 1);
+    if (!b)
+        return NULL;
+    b->refs = 1;
+    b->size = size;
     if (size)
-        *size = 0;
+        memcpy(b->data, data, size); /* data is NULL only when the caller fills the bytes in itself */
+    b->data[size] = 0;
+    return b;
+}
+
+static WlBlob *blob_ref(WlBlob *b)
+{
+    b->refs++;
+    return b;
+}
+
+static void blob_unref(WlBlob *b)
+{
+    if (b && --b->refs == 0)
+        free(b);
+}
+
+/* UTF-8 narrowed to Latin-1 for STRING: a character above U+00FF, or a byte sequence that is not UTF-8, becomes a ? */
+static WlBlob *blob_latin1(const WlBlob *utf8)
+{
+    WlBlob *out = blob_new(NULL, 0);
+    WlBlob *wide = out ? realloc(out, sizeof *out + utf8->size + 1) : NULL;
+    if (!wide)
+    {
+        free(out);
+        return NULL;
+    }
+    out = wide;
+    size_t n = 0;
+    for (size_t i = 0; i < utf8->size;)
+    {
+        uint8_t c = utf8->data[i];
+        if (c < 0x80)
+        {
+            out->data[n++] = c;
+            i++;
+        }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < utf8->size && (utf8->data[i + 1] & 0xC0) == 0x80)
+        {
+            uint32_t cp = (uint32_t)(c & 0x1F) << 6 | (utf8->data[i + 1] & 0x3F);
+            out->data[n++] = cp <= 0xFF ? (uint8_t)cp : '?';
+            i += 2;
+        }
+        else
+        {
+            out->data[n++] = '?';
+            i++;
+            while (i < utf8->size && (utf8->data[i] & 0xC0) == 0x80)
+                i++; /* the rest of a longer character is one ? */
+        }
+    }
+    out->data[n] = 0;
+    out->size = n;
+    return out;
+}
+
+static bool is_text_type(const char *mime)
+{
+    return clip_mime_equal(mime, CLIPBOARD_TEXT);
+}
+
+/* the content of a source for a type a reader asked for (a new reference), or NULL when it has none of that type */
+static WlBlob *source_blob_for(const WlSource *s, const char *mime)
+{
+    for (int i = 0; i < s->n; i++)
+    {
+        const WlItem *it = &s->items[i];
+        if (it->text)
+        {
+            for (int k = 0; k < TEXT_MIME_COUNT; k++)
+                if (strcasecmp(mime, text_mimes[k]) == 0)
+                    return k == TEXT_STRING ? blob_latin1(it->blob) : blob_ref(it->blob);
+        }
+        else if (strcmp(mime, it->mime) == 0)
+            return blob_ref(it->blob);
+    }
     return NULL;
 }
 
-/* ========================================================================== */
-/*  the primary selection                                                     */
-/* ========================================================================== */
-
-#ifdef ZEN_WL_PRIMARY
-
-/* the text types we offer and understand, best first; STRING is Latin-1 and is read as such */
-static const char *const primary_mimes[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"};
-#define PRIMARY_MIME_COUNT 3 /* the ones we offer: not STRING, whose bytes are not UTF-8 */
-#define PRIMARY_STRING 3
-#define PRIMARY_READ_LIMIT (512u << 20) /* a bigger selection is refused (the same limit as X11's) */
-#define PRIMARY_STEP_MS 1000            /* wait for the source, per step */
-#define PRIMARY_BASE_MS 10000           /* the whole transfer: this and 4 ms for every KB that has arrived */
-#define PRIMARY_DEAD_MS 10000           /* how long a source that did not answer is not asked again */
-
-static void offer_offer(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime)
+/* what the platform's own copy answers for an API type (CLIPBOARD_TEXT, or any other name) */
+static const WlItem *source_item_for(const WlSource *s, const char *mime)
 {
-    (void)offer;
-    PrimaryOffer *po = data;
-    for (int i = 0; i < (int)(sizeof primary_mimes / sizeof primary_mimes[0]); i++)
-        if (strcmp(mime, primary_mimes[i]) == 0 && (po->best < 0 || i < po->best))
-            po->best = i;
+    for (int i = 0; i < s->n; i++)
+        if (clip_mime_equal(s->items[i].mime, mime))
+            return &s->items[i];
+    return NULL;
 }
 
-static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {.offer = offer_offer};
-
-static void primary_offer_free(PrimaryOffer *po)
+static void source_free(WlSource *s)
 {
-    if (!po)
+    if (!s)
         return;
-    zwp_primary_selection_offer_v1_destroy(po->offer);
-    free(po);
+    if (s->proxy)
+        sel_source_destroy_proxy(s->sel, s->proxy);
+    for (int i = 0; i < s->n; i++)
+    {
+        free(s->items[i].mime);
+        blob_unref(s->items[i].blob);
+    }
+    free(s);
 }
 
-static void primary_source_free(PrimarySource *ps)
+static void offer_free(WlOffer *o)
 {
-    if (!ps)
+    if (!o)
         return;
-    zwp_primary_selection_source_v1_destroy(ps->src);
-    free(ps->text);
-    free(ps);
+    sel_offer_destroy_proxy(o->sel, o->proxy);
+    for (int i = 0; i < o->n; i++)
+        free(o->mimes[i]);
+    free(o);
 }
 
-/* Write all of it to the pipe the reader gave us, without waiting for ever for a reader that does not read (the whole
-   transfer has a deadline, as the read has), and without a SIGPIPE killing the program when the reader goes away. */
-static void primary_write_all(int fd, const char *p, size_t n)
+/* the index in text_read_order of the best text type this offer lists, or -1 */
+static int offer_text_rank(const WlOffer *o)
 {
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    int best = -1;
+    for (int i = 0; i < o->n; i++)
+        for (int k = 0; k < TEXT_MIME_COUNT; k++)
+            if (strcasecmp(o->mimes[i], text_read_order[k]) == 0 && (best < 0 || k < best))
+                best = k;
+    return best;
+}
+
+/* the name to ask an owner for the API type `mime` under: the best text one, or the type under the owner's own spelling */
+static const char *offer_wire_type(const WlOffer *o, const char *mime, bool *latin1)
+{
+    *latin1 = false;
+    if (is_text_type(mime))
+    {
+        int k = offer_text_rank(o);
+        if (k < 0)
+            return NULL;
+        *latin1 = strcmp(text_read_order[k], "STRING") == 0;
+        return text_read_order[k];
+    }
+    for (int i = 0; i < o->n; i++)
+        if (clip_mime_equal(o->mimes[i], mime))
+            return o->mimes[i];
+    return NULL;
+}
+
+/* ---- serving: what we offer ---- */
+
+/* Fill the pipes of the readers as far as they take, without waiting: each is non-blocking, one that is full is left for the
+   next pump or wait (which polls it for POLLOUT), a reader that went away or whose deadline came is closed. The deadline is
+   the one of the read side: 10 s and 4 ms for every KB to send, from the moment the reader asked. A write to a pipe whose
+   reader has gone raises SIGPIPE, which is blocked for the time of the writes and then taken, so that it never reaches the
+   program. */
+static void sel_send_service(void)
+{
+    if (g.send_n == 0)
+        return;
     sigset_t block, old;
     sigemptyset(&block);
     sigaddset(&block, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &block, &old);
-    const double end = now_ms() + PRIMARY_BASE_MS + (double)n / 256.0;
-    while (n)
+    bool broken = false;
+    const double now = now_ms();
+    for (int i = 0; i < g.send_n;)
     {
-        ssize_t w = write(fd, p, n);
-        if (w > 0)
+        WlSend *t = &g.send[i];
+        bool done = false;
+        while (t->off < t->blob->size)
         {
-            p += w;
-            n -= (size_t)w;
-        }
-        else if (w < 0 && errno == EINTR)
-            continue;
-        else if (w < 0 && errno == EAGAIN)
-        {
-            double left = end - now_ms();
-            if (left <= 0)
+            ssize_t w = write(t->fd, t->blob->data + t->off, t->blob->size - t->off);
+            if (w > 0)
+                t->off += (size_t)w;
+            else if (w < 0 && errno == EINTR)
+                continue;
+            else if (w == 0 || (w < 0 && errno == EAGAIN))
+                break; /* full: the reader has not taken what is there */
+            else
+            {
+                done = broken = true; /* the reader closed its end */
                 break;
-            struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-            poll(&pfd, 1, left > PRIMARY_STEP_MS ? PRIMARY_STEP_MS : (int)left);
+            }
+        }
+        if (t->off >= t->blob->size || now >= t->deadline)
+            done = true;
+        if (done)
+        {
+            close(t->fd);
+            blob_unref(t->blob);
+            *t = g.send[--g.send_n];
         }
         else
-            break; /* the reader closed its end */
+            i++;
     }
-    sigset_t pending;
-    sigpending(&pending);
-    if (sigismember(&pending, SIGPIPE))
+    if (broken)
     {
         const struct timespec none = {0, 0};
         sigtimedwait(&block, NULL, &none); /* the one our write raised: it does not fire when the mask is restored */
@@ -3254,160 +3523,434 @@ static void primary_write_all(int fd, const char *p, size_t n)
     pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
-/* Someone wants what we offer: the compositor hands us the write end of a pipe. */
-static void source_send(void *data, struct zwp_primary_selection_source_v1 *src, const char *mime, int32_t fd)
+static int sel_send_pollfds(struct pollfd *out, int max)
 {
-    (void)src;
-    PrimarySource *ps = data;
-    bool ours = false;
-    for (int i = 0; i < PRIMARY_MIME_COUNT; i++)
-        ours |= strcmp(mime, primary_mimes[i]) == 0;
-    if (ours)
-        primary_write_all(fd, ps->text, ps->len);
-    close(fd);
+    int n = 0;
+    for (int i = 0; i < g.send_n && n < max; i++)
+        out[n++] = (struct pollfd){.fd = g.send[i].fd, .events = POLLOUT};
+    return n;
 }
 
-/* Another program took the selection (or the compositor does not want ours): what we offered is not wanted any more. */
-static void source_cancelled(void *data, struct zwp_primary_selection_source_v1 *src)
+/* ms until the first deadline of a reader being served, 0 if it has passed, -1 when there is none */
+static int64_t sel_send_next_ms(void)
+{
+    if (g.send_n == 0)
+        return -1;
+    double first = g.send[0].deadline;
+    for (int i = 1; i < g.send_n; i++)
+        if (g.send[i].deadline < first)
+            first = g.send[i].deadline;
+    double left = first - now_ms();
+    return left <= 0 ? 0 : (int64_t)left + 1;
+}
+
+/* A reader wants a type of what we offer: the compositor hands us the write end of its pipe. */
+static void sel_source_send(WlSource *s, const char *mime, int fd)
+{
+    WlBlob *blob = source_blob_for(s, mime);
+    if (!blob || g.send_n == WSEL_SEND_MAX)
+    {
+        blob_unref(blob);
+        close(fd); /* a type we do not have, or too many readers at once: the reader sees the end at once */
+        return;
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    g.send[g.send_n++] = (WlSend){fd, blob, 0, now_ms() + SEL_BASE_MS + (double)blob->size / 256.0};
+    sel_send_service(); /* what a pipe takes at once (all of a short text) goes now */
+}
+
+/* Another program took the selection, or the compositor does not want ours: what we offered is not wanted any more. */
+static void sel_source_cancelled(WlSource *s)
+{
+    WlSel *sel = &g.sel[s->sel];
+    const int which = s->sel;
+    if (sel->own == s)
+    {
+        sel->own = NULL;
+        core_selection_lost(which);
+    }
+    source_free(s);
+}
+
+/* ---- what another program offers ---- */
+
+static void sel_offer_type(WlOffer *o, const char *mime)
+{
+    if (o->n >= WSEL_MIMES_MAX || strlen(mime) > WSEL_MIME_LEN)
+        return;
+    o->mimes[o->n] = strdup(mime);
+    if (o->mimes[o->n])
+        o->n++;
+}
+
+/* the compositor made an offer: its types follow, and a `selection` event says whether it is the selection */
+static WlOffer *sel_new_offer(int sel, void *proxy)
+{
+    WlOffer *o = calloc(1, sizeof *o);
+    if (!o)
+    {
+        sel_offer_destroy_proxy(sel, proxy);
+        return NULL;
+    }
+    o->proxy = proxy;
+    o->sel = sel;
+    offer_free(g.sel[sel].pending); /* one that was never selected */
+    g.sel[sel].pending = o;
+    return o;
+}
+
+static void sel_selection_event(int sel, void *proxy)
+{
+    WlSel *s = &g.sel[sel];
+    WlOffer *o = proxy ? wl_proxy_get_user_data(proxy) : NULL;
+    if (o == s->pending)
+        s->pending = NULL;
+    if (s->offer != o)
+        offer_free(s->offer);
+    s->offer = o;
+}
+
+/* ---- wl_data_device (CLIPBOARD; drag and drop is not offered: what arrives for it is dropped) ---- */
+
+static void data_offer_offer(void *data, struct wl_data_offer *offer, const char *mime)
+{
+    (void)offer;
+    sel_offer_type(data, mime);
+}
+
+static void data_offer_source_actions(void *data, struct wl_data_offer *offer, uint32_t actions)
+{
+    (void)data, (void)offer, (void)actions;
+}
+
+static void data_offer_action(void *data, struct wl_data_offer *offer, uint32_t action)
+{
+    (void)data, (void)offer, (void)action;
+}
+
+static const struct wl_data_offer_listener data_offer_listener = {
+    .offer = data_offer_offer,
+    .source_actions = data_offer_source_actions,
+    .action = data_offer_action,
+};
+
+static void data_source_target(void *data, struct wl_data_source *src, const char *mime)
+{
+    (void)data, (void)src, (void)mime;
+}
+
+static void data_source_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd)
 {
     (void)src;
-    PrimarySource *ps = data;
-    if (g.primary_own == ps)
-        g.primary_own = NULL;
-    primary_source_free(ps);
+    sel_source_send(data, mime, fd);
+}
+
+static void data_source_cancelled(void *data, struct wl_data_source *src)
+{
+    (void)src;
+    sel_source_cancelled(data);
+}
+
+static void data_source_dnd_drop_performed(void *data, struct wl_data_source *src)
+{
+    (void)data, (void)src;
+}
+
+static void data_source_dnd_finished(void *data, struct wl_data_source *src)
+{
+    (void)data, (void)src;
+}
+
+static void data_source_action(void *data, struct wl_data_source *src, uint32_t action)
+{
+    (void)data, (void)src, (void)action;
+}
+
+static const struct wl_data_source_listener data_source_listener = {
+    .target = data_source_target,
+    .send = data_source_send,
+    .cancelled = data_source_cancelled,
+    .dnd_drop_performed = data_source_dnd_drop_performed,
+    .dnd_finished = data_source_dnd_finished,
+    .action = data_source_action,
+};
+
+static void data_device_data_offer(void *data, struct wl_data_device *dev, struct wl_data_offer *offer)
+{
+    (void)data, (void)dev;
+    WlOffer *o = sel_new_offer(WSEL_CLIPBOARD, offer);
+    if (o)
+        wl_data_offer_add_listener(offer, &data_offer_listener, o);
+}
+
+static void data_device_enter(void *data, struct wl_data_device *dev, uint32_t serial, struct wl_surface *surface,
+                              wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer)
+{
+    (void)data, (void)dev, (void)serial, (void)surface, (void)x, (void)y;
+    /* a drag came over a window: not accepted (no accept request), and the offer is not kept */
+    if (offer)
+    {
+        WlOffer *o = wl_proxy_get_user_data((struct wl_proxy *)offer);
+        if (o == g.sel[WSEL_CLIPBOARD].pending)
+            g.sel[WSEL_CLIPBOARD].pending = NULL;
+        if (o)
+            offer_free(o);
+    }
+}
+
+static void data_device_leave(void *data, struct wl_data_device *dev)
+{
+    (void)data, (void)dev;
+}
+
+static void data_device_motion(void *data, struct wl_data_device *dev, uint32_t time, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)data, (void)dev, (void)time, (void)x, (void)y;
+}
+
+static void data_device_drop(void *data, struct wl_data_device *dev)
+{
+    (void)data, (void)dev;
+}
+
+static void data_device_selection(void *data, struct wl_data_device *dev, struct wl_data_offer *offer)
+{
+    (void)data, (void)dev;
+    sel_selection_event(WSEL_CLIPBOARD, offer);
+}
+
+static const struct wl_data_device_listener data_device_listener = {
+    .data_offer = data_device_data_offer,
+    .enter = data_device_enter,
+    .leave = data_device_leave,
+    .motion = data_device_motion,
+    .drop = data_device_drop,
+    .selection = data_device_selection,
+};
+
+/* ---- zwp_primary_selection ---- */
+
+#ifdef ZEN_WL_PRIMARY
+static void primary_offer_offer(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime)
+{
+    (void)offer;
+    sel_offer_type(data, mime);
+}
+
+static const struct zwp_primary_selection_offer_v1_listener primary_offer_listener = {.offer = primary_offer_offer};
+
+static void primary_source_send(void *data, struct zwp_primary_selection_source_v1 *src, const char *mime, int32_t fd)
+{
+    (void)src;
+    sel_source_send(data, mime, fd);
+}
+
+static void primary_source_cancelled(void *data, struct zwp_primary_selection_source_v1 *src)
+{
+    (void)src;
+    sel_source_cancelled(data);
 }
 
 static const struct zwp_primary_selection_source_v1_listener primary_source_listener = {
-    .send = source_send,
-    .cancelled = source_cancelled,
+    .send = primary_source_send,
+    .cancelled = primary_source_cancelled,
 };
 
-static void device_data_offer(void *data, struct zwp_primary_selection_device_v1 *dev,
-                              struct zwp_primary_selection_offer_v1 *offer)
+static void primary_device_data_offer(void *data, struct zwp_primary_selection_device_v1 *dev,
+                                      struct zwp_primary_selection_offer_v1 *offer)
 {
-    (void)data;
-    (void)dev;
-    PrimaryOffer *po = calloc(1, sizeof *po);
-    if (!po)
-    {
-        zwp_primary_selection_offer_v1_destroy(offer);
-        return;
-    }
-    po->offer = offer;
-    po->best = -1;
-    zwp_primary_selection_offer_v1_add_listener(offer, &primary_offer_listener, po);
-    primary_offer_free(g.primary_pending); /* one that was never selected */
-    g.primary_pending = po;
+    (void)data, (void)dev;
+    WlOffer *o = sel_new_offer(WSEL_PRIMARY, offer);
+    if (o)
+        zwp_primary_selection_offer_v1_add_listener(offer, &primary_offer_listener, o);
 }
 
-static void device_selection(void *data, struct zwp_primary_selection_device_v1 *dev,
-                             struct zwp_primary_selection_offer_v1 *offer)
+static void primary_device_selection(void *data, struct zwp_primary_selection_device_v1 *dev,
+                                     struct zwp_primary_selection_offer_v1 *offer)
 {
-    (void)data;
-    (void)dev;
-    PrimaryOffer *po = offer ? zwp_primary_selection_offer_v1_get_user_data(offer) : NULL;
-    if (po == g.primary_pending)
-        g.primary_pending = NULL;
-    if (g.primary_offer != po)
-        primary_offer_free(g.primary_offer);
-    g.primary_offer = po;
+    (void)data, (void)dev;
+    sel_selection_event(WSEL_PRIMARY, offer);
 }
 
 static const struct zwp_primary_selection_device_v1_listener primary_device_listener = {
-    .data_offer = device_data_offer,
-    .selection = device_selection,
+    .data_offer = primary_device_data_offer,
+    .selection = primary_device_selection,
 };
+#endif
 
-/* the device exists once both the manager and the seat have been announced, in whichever order */
-static void primary_try_device(void)
+/* a device exists once its manager and the seat have been announced, in whichever order */
+static void sel_try_devices(void)
 {
-    if (g.primary_device || !g.primary_manager || !g.seat)
+    if (!g.seat)
         return;
-    g.primary_device = zwp_primary_selection_device_manager_v1_get_device(g.primary_manager, g.seat);
-    if (g.primary_device)
-        zwp_primary_selection_device_v1_add_listener(g.primary_device, &primary_device_listener, NULL);
+    if (g.data_manager && !g.sel[WSEL_CLIPBOARD].device)
+    {
+        struct wl_data_device *dev = wl_data_device_manager_get_data_device(g.data_manager, g.seat);
+        if (dev)
+        {
+            wl_data_device_add_listener(dev, &data_device_listener, NULL);
+            g.sel[WSEL_CLIPBOARD].device = dev;
+        }
+    }
+#ifdef ZEN_WL_PRIMARY
+    if (g.primary_manager && !g.sel[WSEL_PRIMARY].device)
+    {
+        struct zwp_primary_selection_device_v1 *dev =
+            zwp_primary_selection_device_manager_v1_get_device(g.primary_manager, g.seat);
+        if (dev)
+        {
+            zwp_primary_selection_device_v1_add_listener(dev, &primary_device_listener, NULL);
+            g.sel[WSEL_PRIMARY].device = dev;
+        }
+    }
+#endif
 }
 
-static void primary_teardown(void)
+static void sel_teardown(void)
 {
-    primary_offer_free(g.primary_pending);
-    if (g.primary_offer != g.primary_pending)
-        primary_offer_free(g.primary_offer);
-    primary_source_free(g.primary_own);
-    g.primary_pending = g.primary_offer = NULL;
-    g.primary_own = NULL;
-    if (g.primary_device)
-        zwp_primary_selection_device_v1_destroy(g.primary_device);
+    for (int i = 0; i < g.send_n; i++)
+    {
+        close(g.send[i].fd);
+        blob_unref(g.send[i].blob);
+    }
+    g.send_n = 0;
+    for (int k = 0; k < WSEL_COUNT; k++)
+    {
+        WlSel *s = &g.sel[k];
+        if (s->offer != s->pending)
+            offer_free(s->offer);
+        offer_free(s->pending);
+        source_free(s->own);
+        s->offer = s->pending = NULL;
+        s->own = NULL;
+        if (!s->device)
+            continue;
+        if (k == WSEL_CLIPBOARD)
+        {
+            if (wl_proxy_get_version(s->device) >= WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
+                wl_data_device_release(s->device);
+            else
+                wl_data_device_destroy(s->device);
+        }
+#ifdef ZEN_WL_PRIMARY
+        else
+            zwp_primary_selection_device_v1_destroy(s->device);
+#endif
+        s->device = NULL;
+    }
+    if (g.data_manager)
+        wl_data_device_manager_destroy(g.data_manager);
+    g.data_manager = NULL;
+#ifdef ZEN_WL_PRIMARY
     if (g.primary_manager)
         zwp_primary_selection_device_manager_v1_destroy(g.primary_manager);
-    g.primary_device = NULL;
     g.primary_manager = NULL;
+#endif
 }
 
-bool backend_primary_supported(void)
-{
-    return g.primary_device != NULL;
-}
+/* ---- the calls of the backend interface, one set for both selections ---- */
 
-bool backend_primary_set(const char *utf8, size_t len)
+/* Take the selection and offer `items` (copies). count 0 gives it up, when it is ours. */
+static bool sel_set(int sel, const ClipboardItem *items, int count)
 {
-    if (!g.primary_device)
-        return false;
-    if (!utf8 || len == 0)
+    WlSel *s = &g.sel[sel];
+    if (!s->device)
+        return error_set(sel == WSEL_CLIPBOARD ? "the compositor has no data device manager (wl_data_device_manager)"
+                                               : "the compositor has no primary selection");
+    if (count > WSEL_ITEMS_MAX)
+        count = WSEL_ITEMS_MAX;
+    if (count <= 0)
     {
         /* given up: the compositor is told when it is ours; a selection of another program is left alone */
-        if (g.primary_own)
+        if (s->own)
         {
-            zwp_primary_selection_device_v1_set_selection(g.primary_device, NULL, g.serial);
-            primary_source_free(g.primary_own);
-            g.primary_own = NULL;
+            sel_set_selection_proxy(sel, NULL, g.serial);
+            source_free(s->own);
+            s->own = NULL;
             wl_display_flush(g.display);
         }
         return true;
     }
-    PrimarySource *ps = calloc(1, sizeof *ps);
-    if (ps)
-        ps->text = malloc(len + 1);
-    if (!ps || !ps->text)
-    {
-        if (ps)
-            free(ps->text);
-        free(ps);
+    WlSource *src = calloc(1, sizeof *src);
+    if (!src)
         return error_set("out of memory");
-    }
-    memcpy(ps->text, utf8, len);
-    ps->text[len] = '\0';
-    ps->len = len;
-    ps->src = zwp_primary_selection_device_manager_v1_create_source(g.primary_manager);
-    if (!ps->src)
+    src->sel = sel;
+    for (int i = 0; i < count; i++)
     {
-        free(ps->text);
-        free(ps);
-        return error_set("the compositor did not give a primary selection source");
+        WlItem *it = &src->items[src->n];
+        const bool long_name = strlen(items[i].mime) > WSEL_MIME_LEN;
+        it->mime = long_name ? NULL : strdup(items[i].mime);
+        it->blob = it->mime ? blob_new(items[i].data, items[i].size) : NULL;
+        if (!it->mime || !it->blob)
+        {
+            free(it->mime);
+            it->mime = NULL;
+            source_free(src);
+            return error_set(long_name ? "the clipboard type name is too long" : "out of memory");
+        }
+        it->text = is_text_type(it->mime);
+        src->n++;
     }
-    for (int i = 0; i < PRIMARY_MIME_COUNT; i++)
-        zwp_primary_selection_source_v1_offer(ps->src, primary_mimes[i]);
-    zwp_primary_selection_source_v1_add_listener(ps->src, &primary_source_listener, ps);
-    /* the compositor takes a selection on the serial of the last key or button press of this client */
-    zwp_primary_selection_device_v1_set_selection(g.primary_device, ps->src, g.serial);
-    PrimarySource *old = g.primary_own;
-    g.primary_own = ps;
-    primary_source_free(old); /* replaced: the compositor cancels it, and its events are dropped once it is destroyed */
+    src->proxy = sel_create_source_proxy(sel);
+    if (!src->proxy)
+    {
+        source_free(src);
+        return error_set("the compositor did not give a selection source");
+    }
+    for (int i = 0; i < src->n; i++)
+    {
+        if (src->items[i].text)
+            for (int k = 0; k < TEXT_MIME_COUNT; k++)
+                sel_source_offer_proxy(sel, src->proxy, text_mimes[k]);
+        else
+            sel_source_offer_proxy(sel, src->proxy, src->items[i].mime);
+    }
+    if (sel == WSEL_CLIPBOARD)
+        wl_data_source_add_listener(src->proxy, &data_source_listener, src);
+#ifdef ZEN_WL_PRIMARY
+    else
+        zwp_primary_selection_source_v1_add_listener(src->proxy, &primary_source_listener, src);
+#endif
+    /* the compositor takes a selection on the serial of a recent input event of this client, for the window with the focus */
+    sel_set_selection_proxy(sel, src->proxy, g.serial);
+    WlSource *old = s->own;
+    s->own = src;
+    source_free(old); /* replaced: the compositor cancels it, and its events are dropped once it is destroyed */
     wl_display_flush(g.display);
     return true;
 }
 
-/* Read what another program offers: ask for the text through a pipe and read it, while the program that owns it writes.
-   The same protections as the X11 read: one second per step, a deadline for the whole transfer, a limit on the size, and a
-   source that did not answer is not asked again for a while. */
-static void *primary_read(PrimaryOffer *po, size_t *size)
+static WlSel *sel_current(int sel)
 {
-    if (!po || po->best < 0 || now_ms() < po->dead_until)
+    WlSel *s = &g.sel[sel];
+    if (!s->device)
+        return NULL;
+    dispatch(0); /* what the compositor has said since the last frame: a selection taken, ours cancelled */
+    return s;
+}
+
+static bool sel_has(int sel, const char *mime)
+{
+    WlSel *s = sel_current(sel);
+    if (!s)
+        return false;
+    if (s->own)
+        return source_item_for(s->own, mime) != NULL;
+    bool latin1;
+    return s->offer && offer_wire_type(s->offer, mime, &latin1) != NULL;
+}
+
+/* Read what another program offers: ask for the type through a pipe and read it while the program that owns it writes.
+   The protections of the X11 read: one second per step, a deadline for the whole transfer, a limit on the size, and an
+   owner that did not answer is not asked again for a while. */
+static void *sel_read(WlOffer *o, const char *wire, bool latin1, size_t *size)
+{
+    if (now_ms() < o->dead_until)
         return NULL;
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) != 0)
         return NULL;
-    zwp_primary_selection_offer_v1_receive(po->offer, primary_mimes[po->best], fds[1]);
+    sel_offer_receive_proxy(o->sel, o->proxy, wire, fds[1]);
     close(fds[1]);
     if (wl_display_flush(g.display) < 0 && errno != EAGAIN)
     {
@@ -3420,17 +3963,17 @@ static void *primary_read(PrimaryOffer *po, size_t *size)
     bool ok = all != NULL;
     while (ok)
     {
-        if (now_ms() - start > PRIMARY_BASE_MS + (double)have / 256.0)
+        if (now_ms() - start > SEL_BASE_MS + (double)have / 256.0)
         {
-            po->dead_until = now_ms() + PRIMARY_DEAD_MS;
+            o->dead_until = now_ms() + SEL_DEAD_MS;
             ok = false;
             break;
         }
         struct pollfd pfd = {.fd = fds[0], .events = POLLIN};
-        int r = poll(&pfd, 1, PRIMARY_STEP_MS);
+        int r = poll(&pfd, 1, SEL_STEP_MS);
         if (r == 0)
         {
-            po->dead_until = now_ms() + PRIMARY_DEAD_MS; /* neither data nor the end: it is not asked again for a while */
+            o->dead_until = now_ms() + SEL_DEAD_MS; /* neither data nor the end: it is not asked again for a while */
             ok = false;
             break;
         }
@@ -3443,7 +3986,7 @@ static void *primary_read(PrimaryOffer *po, size_t *size)
         }
         if (have == cap)
         {
-            if (cap >= PRIMARY_READ_LIMIT)
+            if (cap >= SEL_READ_LIMIT)
             {
                 ok = false;
                 break;
@@ -3472,7 +4015,7 @@ static void *primary_read(PrimaryOffer *po, size_t *size)
         return NULL;
     }
     all[have] = '\0';
-    if (po->best == PRIMARY_STRING)
+    if (latin1)
     {
         /* Latin-1 widened to UTF-8 */
         uint8_t *wide = malloc(have * 2 + 1);
@@ -3501,44 +4044,67 @@ static void *primary_read(PrimaryOffer *po, size_t *size)
     return all;
 }
 
-void *backend_primary_get(size_t *size)
+static void *sel_get(int sel, const char *mime, size_t *size)
 {
-    if (!g.primary_device)
+    WlSel *s = sel_current(sel);
+    if (!s)
         return NULL;
-    dispatch(0); /* what the compositor has said since the last frame: a selection taken, ours cancelled */
-    if (g.primary_own)
+    if (s->own)
     {
-        uint8_t *copy = malloc(g.primary_own->len + 1);
+        const WlItem *it = source_item_for(s->own, mime);
+        if (!it)
+            return NULL;
+        uint8_t *copy = malloc(it->blob->size + 1);
         if (!copy)
             return NULL;
-        memcpy(copy, g.primary_own->text, g.primary_own->len + 1);
-        *size = g.primary_own->len;
+        memcpy(copy, it->blob->data, it->blob->size + 1);
+        *size = it->blob->size;
         return copy;
     }
-    return primary_read(g.primary_offer, size);
+    if (!s->offer)
+        return NULL;
+    bool latin1;
+    const char *wire = offer_wire_type(s->offer, mime, &latin1);
+    return wire ? sel_read(s->offer, wire, latin1, size) : NULL;
 }
 
-#else /* the compositor protocol file is not installed: there is no primary selection to offer */
+bool backend_clipboard_set(const ClipboardItem *items, int count)
+{
+    return sel_set(WSEL_CLIPBOARD, items, count);
+}
+
+bool backend_clipboard_has(const char *mime)
+{
+    return sel_has(WSEL_CLIPBOARD, mime);
+}
+
+void *backend_clipboard_get(const char *mime, size_t *size)
+{
+    return sel_get(WSEL_CLIPBOARD, mime, size);
+}
 
 bool backend_primary_supported(void)
 {
-    return false;
+    return g.sel[WSEL_PRIMARY].device != NULL;
 }
 
 bool backend_primary_set(const char *utf8, size_t len)
 {
-    (void)utf8, (void)len;
-    return false;
+    if (!g.sel[WSEL_PRIMARY].device)
+        return false;
+    const ClipboardItem item = {CLIPBOARD_TEXT, utf8, len};
+    return sel_set(WSEL_PRIMARY, &item, utf8 && len ? 1 : 0);
 }
 
 void *backend_primary_get(size_t *size)
 {
-    if (size)
-        *size = 0;
-    return NULL;
+    return sel_get(WSEL_PRIMARY, CLIPBOARD_TEXT, size);
 }
 
-#endif
+bool backend_selection_owned(int which)
+{
+    return which >= 0 && which < WSEL_COUNT && g.sel[which].own != NULL;
+}
 
 int backend_monitor_count(void)
 {
