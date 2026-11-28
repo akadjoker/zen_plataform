@@ -73,8 +73,9 @@ extern "C"
     } GLProfile;
 
     /* Zero means default: 3.3 core on desktop, ES 3.0 on web and android, no MSAA,
-       no debug. The framebuffer is always RGBA8 with 24-bit depth, 8-bit stencil
-       and double buffering. A request the platform cannot satisfy makes
+       no debug, no alpha channel. The framebuffer has 24-bit depth, 8-bit stencil
+       and double buffering, and RGBA8 where alpha is set (Wayland and Android ask for
+       the channel only then; the other platforms always have it). A request the platform cannot satisfy makes
        window_create fail (see platform_get_error); it is never downgraded.
        debug is ignored on the web.
 
@@ -88,6 +89,7 @@ extern "C"
         int major, minor;
         int msaa; /* sample count, 0 to disable */
         bool debug;
+        bool alpha; /* an alpha channel in the framebuffer, for a window that blends with the desktop */
     } GLConfig;
 
     typedef struct
