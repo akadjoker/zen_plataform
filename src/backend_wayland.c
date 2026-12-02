@@ -2536,7 +2536,7 @@ static EGLConfig choose_config(const GLConfig *gl, GLProfile profile, int major)
     const EGLint attribs[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, renderable,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, gl->alpha ? 8 : 0,
         EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
         EGL_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
         EGL_SAMPLES, gl->msaa,
@@ -2546,7 +2546,8 @@ static EGLConfig choose_config(const GLConfig *gl, GLProfile profile, int major)
     EGLint count = 0;
     if (!eglChooseConfig(g.egl, attribs, &config, 1, &count) || count == 0)
     {
-        error_set("no framebuffer configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        error_set("no framebuffer configuration with %s, depth 24, stencil 8 and %d samples", gl->alpha ? "RGBA8" : "RGB8",
+                  gl->msaa);
         return NULL;
     }
     return config;

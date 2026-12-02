@@ -194,14 +194,15 @@ static bool egl_init_context(BackendWindow *b, const GLConfig *gl)
     const EGLint attribs[] = {
         EGL_RENDERABLE_TYPE, major >= 3 ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT,
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, gl->alpha ? 8 : 0,
         EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
         EGL_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
         EGL_SAMPLES, gl->msaa,
         EGL_NONE};
     EGLint count = 0;
     if (!eglChooseConfig(b->dpy, attribs, &b->config, 1, &count) || count == 0)
-        return error_set("no EGL configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        return error_set("no EGL configuration with %s, depth 24, stencil 8 and %d samples", gl->alpha ? "RGBA8" : "RGB8",
+                         gl->msaa);
 
     EGLint ctx_attribs[9];
     int n = 0;
