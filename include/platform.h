@@ -819,6 +819,30 @@ extern "C"
     PLATFORM_API uint8_t *framebuffer_encode_png(const Framebuffer *fb, size_t *out_size);
     PLATFORM_API bool framebuffer_decode_png(Framebuffer *fb, const void *data, size_t size);
 
+    /* Image transforms over a whole Framebuffer (the scissor of draw_set_clip plays no part). The ones with `out`
+       allocate a new packed framebuffer there (free it with framebuffer_free); out may be src itself, and then src's
+       old pixels are released, so do that only with an owned framebuffer. On failure out is left as it was. */
+
+    /* The part of the rectangle inside src; false when nothing of it is. */
+    PLATFORM_API bool fb_crop(Framebuffer *out, const Framebuffer *src, int x, int y, int w, int h);
+    /* Exactly w x h: the rectangle may reach past src, and what lies outside it is `fill` (0 = transparent). */
+    PLATFORM_API bool fb_crop_extended(Framebuffer *out, const Framebuffer *src, int x, int y, int w, int h,
+                                       uint32_t fill);
+    /* SCALE_NEAREST copies texels (pixel art); SCALE_BILINEAR mixes in premultiplied alpha, so a transparent
+       pixel's hidden colour does not bleed into its neighbours. */
+    PLATFORM_API bool fb_resize(Framebuffer *out, const Framebuffer *src, int width, int height, ScaleMode scale);
+    /* Quarter turns clockwise (negative: counter-clockwise); 1 or 3 swaps width and height. */
+    PLATFORM_API bool fb_rotate90(Framebuffer *out, const Framebuffer *src, int turns);
+    PLATFORM_API void fb_flip_h(Framebuffer *fb); /* in place, mirror left-right */
+    PLATFORM_API void fb_flip_v(Framebuffer *fb); /* in place, mirror top-bottom */
+    /* The smallest rectangle holding every pixel whose alpha is above alpha_threshold; false when there is none.
+       Any of the out pointers may be NULL. */
+    PLATFORM_API bool fb_trim_bounds(const Framebuffer *fb, uint8_t alpha_threshold, int *x, int *y, int *w, int *h);
+    /* Overwrite (no blending, no scaling) dst at dx,dy with the src rectangle, clipped to both. dst and src may be
+       the same framebuffer, the rectangles overlapping. */
+    PLATFORM_API void fb_copy_region(Framebuffer *dst, const Framebuffer *src, int sx, int sy, int sw, int sh, int dx,
+                                     int dy);
+
     /* ========================================================================== */
     /*  Geometry                                                                  */
     /* ========================================================================== */

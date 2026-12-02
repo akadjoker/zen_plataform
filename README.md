@@ -320,6 +320,17 @@ framebuffer_alloc(&rt, 320, 200);            // own pixel memory
 framebuffer_load_bmp(&rt, "image.bmp");      // read BMP from disk
 framebuffer_save_bmp(&rt, "out.bmp");        // write BMP to disk
 framebuffer_free(&rt);
+
+Framebuffer spr;
+framebuffer_load_png(&spr, "hero.png");
+int x, y, w, h;
+if (fb_trim_bounds(&spr, 0, &x, &y, &w, &h)) // the box of the visible pixels
+    fb_crop(&spr, &spr, x, y, w, h);         // out == src: replaced in place
+fb_resize(&spr, &spr, spr.width * 4, spr.height * 4, SCALE_NEAREST);
+fb_rotate90(&spr, &spr, 1);                  // a quarter turn clockwise
+fb_flip_h(&spr);
+framebuffer_save_png(&spr, "hero_big.png");
+framebuffer_free(&spr);
 ```
 
 ### Filesystem
@@ -396,6 +407,7 @@ src/
   vulkan_internal.h       the few Vulkan declarations the backends use
   draw2d.c                software rasterizer over Framebuffer
   image.c                 BMP load/save
+  image_ops.c             crop, resize, flip, rotate90, trim bounds, region copy
   os.c                    filesystem and path utilities
   os_backend.h            asset-hook interface for Android/web
 tests/
@@ -423,6 +435,7 @@ tests/
   test_draw2d.c           rasterizer tests (nearest + bilinear blit)
   test_fs.c               filesystem round-trip tests
   test_image.c            BMP read/write round-trip
+  test_image_ops.c        image transforms, pixel by pixel
 examples/
   hello_x11.c             minimal GL example
   clipboard_web.c         the web backend's paste, copy and cut and its text keys, in a page (tests/web/run_clip_web.js)
