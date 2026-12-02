@@ -2559,6 +2559,24 @@ static int64_t wait_service_ns(void)
     return ns;
 }
 
+/* Whether the pump has something in Xlib's queue (XPending also reads what the server sent). The input method's own
+   traffic at the head of the queue (the XIM ClientMessages ibus sends after a key, say) is handed to it here and dropped:
+   the pump would only give it to XFilterEvent too and have nothing for the program, and the wait would end in an empty
+   frame each time (test_wait_x11 under ibus). Only the head, so the order of what stays does not change; keys always
+   stay, the pump has to see which ones the method takes. */
+static bool queue_has_work(void)
+{
+    while (XPending(g.dpy) > 0)
+    {
+        XEvent ev;
+        XPeekEvent(g.dpy, &ev);
+        if (ev.type == KeyPress || ev.type == KeyRelease || ev.type == GenericEvent || !XFilterEvent(&ev, None))
+            return true;
+        XNextEvent(g.dpy, &ev);
+    }
+    return false;
+}
+
 /* The order is what makes this free of the lost wake-up: XPending first (it flushes our requests, reads what the server has
    sent into Xlib's queue, and also sees events that xcb under Xlib has queued, which XQLength does not), and only when it
    says nothing is there, poll on the socket. Events that something else read off the socket (a reply wait in this
@@ -2591,7 +2609,7 @@ bool backend_wait_events(int64_t timeout_ns)
                     handle_global_event(&ev);
             }
         }
-        else if (XPending(g.dpy) > 0)
+        else if (queue_has_work())
             return true;
         int64_t left = -1;
         if (limit >= 0)
@@ -2625,7 +2643,7 @@ bool backend_wait_events(int64_t timeout_ns)
                 return true;
         }
         if (limit >= 0 && (int64_t)time_nanos() - start >= limit)
-            return g.io_lost || (g.windows && XPending(g.dpy) > 0);
+            return g.io_lost || (g.windows && queue_has_work());
     }
 }
 
