@@ -763,7 +763,8 @@ extern "C"
     typedef enum
     {
         BLEND_NONE, /* overwrite */
-        BLEND_ALPHA /* source-over onto an opaque destination */
+        BLEND_ALPHA /* source-over, straight alpha: an opaque destination stays opaque, a transparent one takes the
+                       source as it is, a translucent one gets alpha sa + da*(1-sa) */
     } BlendMode;
 
     typedef enum

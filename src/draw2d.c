@@ -68,16 +68,31 @@ void framebuffer_free(Framebuffer *fb)
 
 /* ---- color helpers ---- */
 
-/* Source over destination, the result opaque. Each channel is (s*a + d*(255-a) + 127) / 255, with the division by 255
-   done as (y + 1 + (y >> 8)) >> 8, exact for every y up to 65534 (test_draw2d checks all of them): red and blue go
-   through together in the two 16-bit halves of one word, green on its own. Three divisions fewer per pixel. */
+/* Source over a destination that is not opaque, in straight alpha: alpha sa + da*(1-sa), each channel the mix of the
+   two weighted by their coverage, rounded. */
+static uint32_t blend_over_translucent(uint32_t dst, uint32_t src, uint32_t sa, uint32_t da)
+{
+    const uint32_t oa = sa * 255 + da * (255 - sa); /* the alpha of the result, times 255 */
+    uint32_t out = ((oa + 127) / 255) << 24;
+    for (int k = 0; k < 24; k += 8)
+        out |= ((((src >> k) & 0xFF) * sa * 255 + ((dst >> k) & 0xFF) * da * (255 - sa) + oa / 2) / oa) << k;
+    return out;
+}
+
+/* Source over destination. Onto an opaque destination (the common case: a window) the result is opaque and each
+   channel is (s*a + d*(255-a) + 127) / 255, with the division by 255 done as (y + 1 + (y >> 8)) >> 8, exact for every
+   y up to 65534 (test_draw2d checks all of them): red and blue go through together in the two 16-bit halves of one
+   word, green on its own. Three divisions fewer per pixel. Onto a transparent pixel it is the source as it is; onto a
+   translucent one, blend_over_translucent (an image with a transparent background keeps it). */
 static inline uint32_t blend_over(uint32_t dst, uint32_t src)
 {
-    uint32_t sa = src >> 24;
-    if (sa == 0xFF)
-        return src | 0xFF000000u;
+    uint32_t sa = src >> 24, da = dst >> 24;
     if (sa == 0)
         return dst;
+    if (sa == 0xFF || da == 0)
+        return src;
+    if (da != 0xFF)
+        return blend_over_translucent(dst, src, sa, da);
     uint32_t ia = 255 - sa;
     uint32_t rb = (src & 0x00FF00FFu) * sa + (dst & 0x00FF00FFu) * ia + 0x007F007Fu;
     rb = ((rb + ((rb >> 8) & 0x00FF00FFu) + 0x00010001u) >> 8) & 0x00FF00FFu;

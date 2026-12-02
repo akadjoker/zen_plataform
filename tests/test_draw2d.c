@@ -183,6 +183,67 @@ static void test_blend_exact(void)
     free(fb.pixels);
 }
 
+/* Onto a destination that is not opaque, BLEND_ALPHA used to give an opaque result, the hidden colour of the
+   destination mixed in: 50% red over transparent came out opaque dark red, and a sprite drawn on a transparent image
+   lost its background. Now it is source-over in straight alpha: onto alpha 0 the source as it is; onto a translucent
+   pixel alpha sa + da*(1-sa) and each channel weighted by coverage, against the plain formula for every pair of
+   alphas. */
+static void test_blend_translucent(void)
+{
+    Framebuffer fb = make_fb(1, 1);
+    fb.pixels[0] = 0;
+    draw_pixel(&fb, 0, 0, 0x80FF0000, BLEND_ALPHA);
+    CHECK(fb.pixels[0] == 0x80FF0000);
+    fb.pixels[0] = 0x0012ABCD; /* alpha 0 with a hidden colour: it plays no part */
+    draw_pixel(&fb, 0, 0, 0x40336699, BLEND_ALPHA);
+    CHECK(fb.pixels[0] == 0x40336699);
+    fb.pixels[0] = 0x80FF0000;
+    draw_pixel(&fb, 0, 0, 0x00FFFFFF, BLEND_ALPHA); /* nothing over a translucent pixel */
+    CHECK(fb.pixels[0] == 0x80FF0000);
+
+    int wrong = 0;
+    const uint32_t s = 0x00C83214, d = 0x0010E080;
+    for (uint32_t sa = 0; sa < 256; sa++)
+        for (uint32_t da = 0; da < 256; da++)
+        {
+            fb.pixels[0] = da << 24 | d;
+            draw_pixel(&fb, 0, 0, sa << 24 | s, BLEND_ALPHA);
+            uint32_t want;
+            if (sa == 0)
+                want = da << 24 | d;
+            else if (sa == 255 || da == 0)
+                want = sa << 24 | s;
+            else if (da == 255)
+            {
+                want = 0xFF000000u;
+                for (int k = 0; k < 24; k += 8)
+                    want |= ((((s >> k) & 255) * sa + ((d >> k) & 255) * (255 - sa) + 127) / 255) << k;
+            }
+            else
+            {
+                /* in 255ths of 255ths: coverage sa*255 of the source and da*(255-sa) of the destination, halves up */
+                const uint64_t ws = sa * 255, wd = da * (255 - sa), o = ws + wd;
+                want = (uint32_t)((2 * o + 255) / 510) << 24;
+                for (int k = 0; k < 24; k += 8)
+                    want |= (uint32_t)((2 * (((s >> k) & 255) * ws + ((d >> k) & 255) * wd) + o) / (2 * o)) << k;
+            }
+            if (fb.pixels[0] != want)
+                wrong++;
+        }
+    CHECK(wrong == 0);
+    free(fb.pixels);
+
+    /* a blit onto a transparent image keeps the transparent pixels and the translucent ones as they were drawn */
+    Framebuffer src = make_fb(2, 1), dst = make_fb(3, 1);
+    src.pixels[0] = 0x80FF0000;
+    src.pixels[1] = 0x00000000;
+    dst.pixels[0] = dst.pixels[1] = dst.pixels[2] = 0;
+    draw_blit(&dst, &src, 0, 0, 2, 1, 1, 0, 2, 1, BLEND_ALPHA, SCALE_NEAREST);
+    CHECK(dst.pixels[0] == 0 && dst.pixels[1] == 0x80FF0000 && dst.pixels[2] == 0);
+    free(src.pixels);
+    free(dst.pixels);
+}
+
 /* A source rectangle that reaches outside the source reads the nearest edge of it, as the nearest-neighbour path
    always did. The bilinear path used to read the neighbour texel without checking: before the source (a negative
    rectangle) or after it (a rectangle longer than the source), outside the pixels and in the next or the previous row. */
@@ -272,6 +333,7 @@ int main(void)
     test_clear_pixel();
     test_blend();
     test_blend_exact();
+    test_blend_translucent();
     test_rect_line();
     test_circle_triangle();
     test_blit();
