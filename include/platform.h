@@ -843,6 +843,40 @@ extern "C"
     PLATFORM_API void fb_copy_region(Framebuffer *dst, const Framebuffer *src, int sx, int sy, int sw, int sh, int dx,
                                      int dy);
 
+    /* Colour, in place. A tolerance is the largest difference allowed in any one channel (0 = exact). */
+    /* Multiply every channel by color's (0xFFFFFFFF changes nothing; its alpha fades the image). */
+    PLATFORM_API void fb_tint(Framebuffer *fb, uint32_t color);
+    /* Pixels within tolerance of `from` (alpha compared too) become `to`; returns how many. */
+    PLATFORM_API size_t fb_replace_color(Framebuffer *fb, uint32_t from, uint32_t to, uint8_t tolerance);
+    /* Visible pixels whose RGB is within tolerance of key's become transparent (their RGB is kept); returns how
+       many. */
+    PLATFORM_API size_t fb_color_key(Framebuffer *fb, uint32_t key, uint8_t tolerance);
+    /* Give the pixels with alpha <= alpha_threshold the RGB of the nearest pixel above it, within radius (radius <= 0:
+       spread over the whole image). Alpha is not touched: it stops dark fringes when the image is later filtered
+       or scaled. False only when memory runs out. */
+    PLATFORM_API bool fb_fix_alpha_edges(Framebuffer *fb, uint8_t alpha_threshold, int radius);
+    /* Paint `color` on the transparent (alpha 0) pixels up to `thickness` steps from a visible one, stepping to the 4
+       side neighbours, or the 8 with diagonals. The image does not grow: pad it first with fb_crop_extended. */
+    PLATFORM_API bool fb_outline(Framebuffer *fb, uint32_t color, int thickness, bool diagonals);
+
+    /* Filters into `out` (out may be src). Past an edge the edge pixel repeats. Blurs mix in premultiplied alpha. */
+    PLATFORM_API bool fb_blur(Framebuffer *out, const Framebuffer *src, int radius); /* box of 2*radius + 1 */
+    /* sigma is the standard deviation in pixels (Pillow's GaussianBlur radius); the kernel reaches 3 sigma. */
+    PLATFORM_API bool fb_gaussian_blur(Framebuffer *out, const Framebuffer *src, float sigma);
+    /* 3x3 kernels on the colour; alpha is kept. Pixels hidden under alpha 0 count: fb_fix_alpha_edges first. */
+    PLATFORM_API bool fb_sharpen(Framebuffer *out, const Framebuffer *src);
+    PLATFORM_API bool fb_emboss(Framebuffer *out, const Framebuffer *src);
+    /* Height = luma (Rec. 601) times alpha, as opaque grey: transparent is the ground. */
+    PLATFORM_API bool fb_heightmap(Framebuffer *out, const Framebuffer *src);
+    /* Sobel magnitude of that height, opaque grey. */
+    PLATFORM_API bool fb_edge(Framebuffer *out, const Framebuffer *src);
+    /* Tangent-space normals from that height, OpenGL convention (green up; flat = 0xFF8080FF). For DirectX
+       invert green. */
+    PLATFORM_API bool fb_normal_map(Framebuffer *out, const Framebuffer *src, float strength);
+    /* How many distinct colours (all of alpha 0 count as one, 0); the first `max` of them, in order of first sight
+       (rows top to bottom), go to colors when it is not NULL. 0 only when memory runs out. */
+    PLATFORM_API size_t fb_count_colors(const Framebuffer *fb, uint32_t *colors, size_t max);
+
     /* ========================================================================== */
     /*  Geometry                                                                  */
     /* ========================================================================== */

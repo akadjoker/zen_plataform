@@ -2,6 +2,8 @@
  * image_ops.c - Whole-image transforms over a Framebuffer: crop (inside the image or padded past its edges), resize
  * (nearest or bilinear), flips, quarter turns, the bounds of the visible pixels and a raw region copy. Ported from the
  * Pixmap of prisma3d (RGBA bytes) and the ComputeTrimBounds of Kinetix2D, to the one pixel format here, 0xAARRGGBB.
+ * Then colour and filters: tint, colour replace and key, alpha edge fix, outline, box and gaussian blur, sharpen,
+ * emboss, edge, height and normal maps, and the count of distinct colours.
  *
  * None of these looks at the scissor of draw_set_clip: they work on the whole image, not on a drawing. A source may
  * have a stride wider than its width; every framebuffer made here is packed (stride == width). The ones that make a
@@ -305,4 +307,578 @@ void fb_copy_region(Framebuffer *dst, const Framebuffer *src, int sx, int sy, in
         memmove(dst->pixels + (size_t)(yy + oy) * dst->stride + (size_t)(x0 + ox),
                 src->pixels + (size_t)yy * src->stride + (size_t)x0, n);
     }
+}
+
+/* ==== colour and filters ====
+ *
+ * The in-place ones change fb and nothing else. The filters make a new image in `out` (out may be src, as above).
+ * A neighbourhood that reaches past an edge repeats the edge pixel. Everything is integer (the core links no libm). */
+
+static inline uint32_t ch(uint32_t p, int shift)
+{
+    return (p >> shift) & 0xFF;
+}
+
+static inline uint32_t mul8(uint32_t a, uint32_t b) /* a * b / 255, rounded: 255 * x = x */
+{
+    return (a * b + 127) / 255;
+}
+
+static inline int clamp255(int64_t v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : (int)v;
+}
+
+static inline uint32_t argb(uint32_t a, uint32_t r, uint32_t g, uint32_t b)
+{
+    return a << 24 | r << 16 | g << 8 | b;
+}
+
+/* Rec. 601 luma, rounded: 0..255. */
+static inline int luma(uint32_t p)
+{
+    return (int)((299 * ch(p, 16) + 587 * ch(p, 8) + 114 * ch(p, 0) + 500) / 1000);
+}
+
+static inline uint32_t max_diff(uint32_t p, uint32_t q, bool alpha)
+{
+    uint32_t m = 0;
+    for (int s = alpha ? 24 : 16; s >= 0; s -= 8)
+    {
+        uint32_t a = ch(p, s), b = ch(q, s), d = a > b ? a - b : b - a;
+        if (d > m)
+            m = d;
+    }
+    return m;
+}
+
+void fb_tint(Framebuffer *fb, uint32_t color)
+{
+    if (!fb_ok(fb))
+        return;
+    const uint32_t ta = ch(color, 24), tr = ch(color, 16), tg = ch(color, 8), tb = ch(color, 0);
+    for (int y = 0; y < fb->height; y++)
+    {
+        uint32_t *row = fb->pixels + (size_t)y * fb->stride;
+        for (int x = 0; x < fb->width; x++)
+        {
+            const uint32_t p = row[x];
+            row[x] = argb(mul8(ch(p, 24), ta), mul8(ch(p, 16), tr), mul8(ch(p, 8), tg), mul8(ch(p, 0), tb));
+        }
+    }
+}
+
+size_t fb_replace_color(Framebuffer *fb, uint32_t from, uint32_t to, uint8_t tolerance)
+{
+    if (!fb_ok(fb))
+        return 0;
+    size_t n = 0;
+    for (int y = 0; y < fb->height; y++)
+    {
+        uint32_t *row = fb->pixels + (size_t)y * fb->stride;
+        for (int x = 0; x < fb->width; x++)
+            if (max_diff(row[x], from, true) <= tolerance)
+            {
+                row[x] = to;
+                n++;
+            }
+    }
+    return n;
+}
+
+size_t fb_color_key(Framebuffer *fb, uint32_t key, uint8_t tolerance)
+{
+    if (!fb_ok(fb))
+        return 0;
+    size_t n = 0;
+    for (int y = 0; y < fb->height; y++)
+    {
+        uint32_t *row = fb->pixels + (size_t)y * fb->stride;
+        for (int x = 0; x < fb->width; x++)
+            if ((row[x] >> 24) && max_diff(row[x], key, false) <= tolerance)
+            {
+                row[x] &= 0x00FFFFFFu;
+                n++;
+            }
+    }
+    return n;
+}
+
+/* Only the colour of pixels at or under the threshold changes, and only from pixels above it, whose colour never
+   changes: no copy of the image is needed for the windowed search. */
+bool fb_fix_alpha_edges(Framebuffer *fb, uint8_t alpha_threshold, int radius)
+{
+    if (!fb_ok(fb))
+        return false;
+    const int w = fb->width, h = fb->height;
+#define SOLID(px) (((px) >> 24) > alpha_threshold)
+    if (radius > 0)
+    {
+        for (int y = 0; y < h; y++)
+        {
+            uint32_t *row = fb->pixels + (size_t)y * fb->stride;
+            for (int x = 0; x < w; x++)
+            {
+                if (SOLID(row[x]))
+                    continue;
+                int best = -1;
+                uint32_t colour = 0;
+                const int y0 = y - radius < 0 ? 0 : y - radius, y1 = y + radius >= h ? h - 1 : y + radius;
+                const int x0 = x - radius < 0 ? 0 : x - radius, x1 = x + radius >= w ? w - 1 : x + radius;
+                for (int ky = y0; ky <= y1; ky++)
+                {
+                    const uint32_t *r = row_of(fb, ky);
+                    for (int kx = x0; kx <= x1; kx++)
+                    {
+                        const int d = (ky - y) * (ky - y) + (kx - x) * (kx - x);
+                        if ((best < 0 || d < best) && SOLID(r[kx]))
+                        {
+                            best = d;
+                            colour = r[kx];
+                        }
+                    }
+                }
+                if (best >= 0)
+                    row[x] = (row[x] & 0xFF000000u) | (colour & 0x00FFFFFFu);
+            }
+        }
+        return true;
+    }
+
+    /* No radius: spread the colours outwards over the whole image, a breadth-first flood from every solid pixel at
+       once (the fill_transparent_color of the Pixmap). */
+    const size_t count = (size_t)w * h;
+    if (count > UINT32_MAX)
+        return false;
+    uint8_t *seen = calloc(count, 1);
+    uint32_t *queue = malloc(count * sizeof *queue);
+    if (!seen || !queue)
+    {
+        free(seen);
+        free(queue);
+        return false;
+    }
+    size_t tail = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            if (SOLID(row_of(fb, y)[x]))
+            {
+                seen[(size_t)y * w + x] = 1;
+                queue[tail++] = (uint32_t)((size_t)y * w + x);
+            }
+    static const int step_x[4] = {1, -1, 0, 0}, step_y[4] = {0, 0, 1, -1};
+    for (size_t head = 0; head < tail; head++)
+    {
+        const int x = (int)(queue[head] % (uint32_t)w), y = (int)(queue[head] / (uint32_t)w);
+        const uint32_t colour = row_of(fb, y)[x] & 0x00FFFFFFu;
+        for (int n = 0; n < 4; n++)
+        {
+            const int nx = x + step_x[n], ny = y + step_y[n];
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h || seen[(size_t)ny * w + nx])
+                continue;
+            seen[(size_t)ny * w + nx] = 1;
+            uint32_t *p = fb->pixels + (size_t)ny * fb->stride + nx;
+            *p = (*p & 0xFF000000u) | colour;
+            queue[tail++] = (uint32_t)((size_t)ny * w + nx);
+        }
+    }
+#undef SOLID
+    free(seen);
+    free(queue);
+    return true;
+}
+
+bool fb_outline(Framebuffer *fb, uint32_t color, int thickness, bool diagonals)
+{
+    if (!fb_ok(fb))
+        return false;
+    if (thickness <= 0)
+        return true;
+    if (thickness > 65534)
+        thickness = 65534;
+    const int w = fb->width, h = fb->height;
+    /* ring[i]: 0 empty, 1 visible from the start, k + 1 added by pass k. A pass only grows from rings before it. */
+    uint16_t *ring = malloc((size_t)w * h * sizeof *ring);
+    if (!ring)
+        return false;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            ring[(size_t)y * w + x] = (row_of(fb, y)[x] >> 24) ? 1 : 0;
+    bool grew = true;
+    for (int pass = 1; pass <= thickness && grew; pass++)
+    {
+        grew = false;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                if (ring[(size_t)y * w + x])
+                    continue;
+                bool touch = false;
+                for (int dy = -1; dy <= 1 && !touch; dy++)
+                    for (int dx = -1; dx <= 1 && !touch; dx++)
+                    {
+                        if ((!dx && !dy) || (!diagonals && dx && dy))
+                            continue;
+                        const int nx = x + dx, ny = y + dy;
+                        if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+                            continue;
+                        const uint16_t r = ring[(size_t)ny * w + nx];
+                        touch = r && r <= pass;
+                    }
+                if (touch)
+                {
+                    ring[(size_t)y * w + x] = (uint16_t)(pass + 1);
+                    grew = true;
+                }
+            }
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            if (ring[(size_t)y * w + x] > 1)
+                fb->pixels[(size_t)y * fb->stride + x] = color;
+    free(ring);
+    return true;
+}
+
+/* ---- blurs: a separable kernel in premultiplied alpha, rounded once at the end ---- */
+
+static bool convolve_separable(Framebuffer *out, const Framebuffer *src, const uint32_t *k, int r)
+{
+    const int w = src->width, h = src->height;
+    uint64_t ksum = 0;
+    for (int i = 0; i <= 2 * r; i++)
+        ksum += k[i];
+    const uint64_t total = ksum * ksum;
+    Framebuffer res;
+    if (!framebuffer_alloc(&res, w, h))
+        return false;
+    uint64_t *tmp = malloc((size_t)w * h * 4 * sizeof *tmp); /* per pixel: a, a*r, a*g, a*b, summed across */
+    if (!tmp)
+    {
+        framebuffer_free(&res);
+        return false;
+    }
+    for (int y = 0; y < h; y++)
+    {
+        const uint32_t *row = row_of(src, y);
+        for (int x = 0; x < w; x++)
+        {
+            uint64_t s[4] = {0, 0, 0, 0};
+            for (int i = -r; i <= r; i++)
+            {
+                const uint32_t p = row[clamp_i((int64_t)x + i, w)];
+                const uint64_t a = (uint64_t)(p >> 24) * k[i + r];
+                s[0] += a;
+                s[1] += a * ch(p, 16);
+                s[2] += a * ch(p, 8);
+                s[3] += a * ch(p, 0);
+            }
+            memcpy(tmp + ((size_t)y * w + x) * 4, s, sizeof s);
+        }
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            uint64_t s[4] = {0, 0, 0, 0};
+            for (int j = -r; j <= r; j++)
+            {
+                const uint64_t *t = tmp + ((size_t)clamp_i((int64_t)y + j, h) * w + x) * 4;
+                for (int c = 0; c < 4; c++)
+                    s[c] += t[c] * k[j + r];
+            }
+            uint32_t p = 0;
+            if (s[0])
+                p = argb((uint32_t)((s[0] + total / 2) / total), (uint32_t)((s[1] + s[0] / 2) / s[0]),
+                         (uint32_t)((s[2] + s[0] / 2) / s[0]), (uint32_t)((s[3] + s[0] / 2) / s[0]));
+            res.pixels[(size_t)y * res.stride + x] = p;
+        }
+    free(tmp);
+    give(out, src, &res);
+    return true;
+}
+
+#define MAX_BLUR_RADIUS 1024
+
+bool fb_blur(Framebuffer *out, const Framebuffer *src, int radius)
+{
+    if (!out || !fb_ok(src))
+        return false;
+    if (radius < 0)
+        radius = 0;
+    if (radius > MAX_BLUR_RADIUS)
+        radius = MAX_BLUR_RADIUS;
+    uint32_t *k = malloc((size_t)(2 * radius + 1) * sizeof *k);
+    if (!k)
+        return false;
+    for (int i = 0; i <= 2 * radius; i++)
+        k[i] = 1;
+    const bool ok = convolve_separable(out, src, k, radius);
+    free(k);
+    return ok;
+}
+
+/* e^-x for x >= 0, without libm: halve x until it is small, Taylor, then square back. */
+static double exp_neg(double x)
+{
+    int halvings = 0;
+    while (x > 0.25)
+    {
+        x *= 0.5;
+        halvings++;
+    }
+    double term = 1.0, sum = 1.0;
+    for (int n = 1; n <= 10; n++)
+    {
+        term *= -x / n;
+        sum += term;
+    }
+    while (halvings--)
+        sum *= sum;
+    return sum;
+}
+
+bool fb_gaussian_blur(Framebuffer *out, const Framebuffer *src, float sigma)
+{
+    if (!out || !fb_ok(src))
+        return false;
+    if (!(sigma > 0.0f)) /* NaN too */
+        sigma = 0.0f;
+    if (sigma > MAX_BLUR_RADIUS / 3.0f)
+        sigma = MAX_BLUR_RADIUS / 3.0f;
+    const int r = (int)(3.0f * sigma + 0.999f); /* the kernel reaches 3 sigma */
+    uint32_t *k = malloc((size_t)(2 * r + 1) * sizeof *k);
+    if (!k)
+        return false;
+    k[r] = 4096; /* sigma 0 is a kernel of one: a copy (and no 0 / 0) */
+    for (int i = 1; i <= r; i++)
+        k[r - i] = k[r + i] = (uint32_t)(4096.0 * exp_neg((double)i * i / (2.0 * sigma * sigma)) + 0.5);
+    const bool ok = convolve_separable(out, src, k, r);
+    free(k);
+    return ok;
+}
+
+/* ---- 3x3 kernels on the straight colour; alpha is kept ---- */
+
+static bool convolve3(Framebuffer *out, const Framebuffer *src, const int k[9], int bias)
+{
+    const int w = src->width, h = src->height;
+    Framebuffer res;
+    if (!framebuffer_alloc(&res, w, h))
+        return false;
+    for (int y = 0; y < h; y++)
+    {
+        const uint32_t *rows[3] = {row_of(src, clamp_i(y - 1, h)), row_of(src, y), row_of(src, clamp_i(y + 1, h))};
+        for (int x = 0; x < w; x++)
+        {
+            const int xs[3] = {clamp_i(x - 1, w), x, clamp_i(x + 1, w)};
+            int64_t s[3] = {bias, bias, bias};
+            for (int j = 0; j < 3; j++)
+                for (int i = 0; i < 3; i++)
+                {
+                    const uint32_t p = rows[j][xs[i]];
+                    const int kv = k[j * 3 + i];
+                    s[0] += kv * (int)ch(p, 16);
+                    s[1] += kv * (int)ch(p, 8);
+                    s[2] += kv * (int)ch(p, 0);
+                }
+            res.pixels[(size_t)y * res.stride + x] =
+                argb(rows[1][x] >> 24, (uint32_t)clamp255(s[0]), (uint32_t)clamp255(s[1]), (uint32_t)clamp255(s[2]));
+        }
+    }
+    give(out, src, &res);
+    return true;
+}
+
+bool fb_sharpen(Framebuffer *out, const Framebuffer *src)
+{
+    static const int k[9] = {0, -1, 0, -1, 5, -1, 0, -1, 0};
+    return out && fb_ok(src) && convolve3(out, src, k, 0);
+}
+
+bool fb_emboss(Framebuffer *out, const Framebuffer *src)
+{
+    static const int k[9] = {-2, -1, 0, -1, 1, 1, 0, 1, 2};
+    return out && fb_ok(src) && convolve3(out, src, k, 128);
+}
+
+/* ---- height: luma times alpha, so the transparent part is the ground ---- */
+
+static inline int height_of(uint32_t p)
+{
+    return (int)mul8((uint32_t)luma(p), p >> 24);
+}
+
+/* Sobel of the height around x,y: gx grows to the right, gy downwards; each within +-1020. */
+static void sobel(const Framebuffer *src, int x, int y, int *gx, int *gy)
+{
+    const int w = src->width, h = src->height;
+    const uint32_t *rows[3] = {row_of(src, clamp_i(y - 1, h)), row_of(src, y), row_of(src, clamp_i(y + 1, h))};
+    const int xs[3] = {clamp_i(x - 1, w), x, clamp_i(x + 1, w)};
+    int v[3][3];
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++)
+            v[j][i] = height_of(rows[j][xs[i]]);
+    *gx = (v[0][2] + 2 * v[1][2] + v[2][2]) - (v[0][0] + 2 * v[1][0] + v[2][0]);
+    *gy = (v[2][0] + 2 * v[2][1] + v[2][2]) - (v[0][0] + 2 * v[0][1] + v[0][2]);
+}
+
+static int isqrt(int64_t v)
+{
+    if (v <= 0)
+        return 0;
+    int64_t x = v, y = (x + 1) / 2;
+    while (y < x)
+    {
+        x = y;
+        y = (x + v / x) / 2;
+    }
+    return (int)x;
+}
+
+bool fb_heightmap(Framebuffer *out, const Framebuffer *src)
+{
+    if (!out || !fb_ok(src))
+        return false;
+    Framebuffer res;
+    if (!framebuffer_alloc(&res, src->width, src->height))
+        return false;
+    for (int y = 0; y < src->height; y++)
+        for (int x = 0; x < src->width; x++)
+        {
+            const uint32_t g = (uint32_t)height_of(row_of(src, y)[x]);
+            res.pixels[(size_t)y * res.stride + x] = argb(255, g, g, g);
+        }
+    give(out, src, &res);
+    return true;
+}
+
+bool fb_edge(Framebuffer *out, const Framebuffer *src)
+{
+    if (!out || !fb_ok(src))
+        return false;
+    Framebuffer res;
+    if (!framebuffer_alloc(&res, src->width, src->height))
+        return false;
+    for (int y = 0; y < src->height; y++)
+        for (int x = 0; x < src->width; x++)
+        {
+            int gx, gy;
+            sobel(src, x, y, &gx, &gy);
+            const uint32_t e = (uint32_t)clamp255(isqrt((int64_t)gx * gx + (int64_t)gy * gy));
+            res.pixels[(size_t)y * res.stride + x] = argb(255, e, e, e);
+        }
+    give(out, src, &res);
+    return true;
+}
+
+static float fsqrt(float v)
+{
+    if (v <= 0.0f)
+        return 0.0f;
+    uint32_t i;
+    memcpy(&i, &v, sizeof i);
+    i = 0x1fbd1df5u + (i >> 1);
+    float r;
+    memcpy(&r, &i, sizeof r);
+    for (int k = 0; k < 4; k++)
+        r = 0.5f * (r + v / r);
+    return r;
+}
+
+static inline uint32_t unit_to_byte(float n) /* -1..1 to 0..255, 0 to 128 */
+{
+    return (uint32_t)clamp255((int64_t)((n * 0.5f + 0.5f) * 255.0f + 0.5f));
+}
+
+bool fb_normal_map(Framebuffer *out, const Framebuffer *src, float strength)
+{
+    if (!out || !fb_ok(src))
+        return false;
+    Framebuffer res;
+    if (!framebuffer_alloc(&res, src->width, src->height))
+        return false;
+    for (int y = 0; y < src->height; y++)
+        for (int x = 0; x < src->width; x++)
+        {
+            int gx, gy;
+            sobel(src, x, y, &gx, &gy);
+            /* The normal leans away from the climb. Green is up (OpenGL): a height rising down the image faces up. */
+            float nx = -(float)gx / 255.0f * strength, ny = (float)gy / 255.0f * strength, nz = 1.0f;
+            const float len = fsqrt(nx * nx + ny * ny + nz * nz);
+            nx /= len, ny /= len, nz /= len;
+            res.pixels[(size_t)y * res.stride + x] = argb(255, unit_to_byte(nx), unit_to_byte(ny), unit_to_byte(nz));
+        }
+    give(out, src, &res);
+    return true;
+}
+
+/* ---- distinct colours ---- */
+
+static inline size_t mix32(uint32_t h) /* every bit of the colour reaches the low bits of the slot */
+{
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+
+size_t fb_count_colors(const Framebuffer *fb, uint32_t *colors, size_t max)
+{
+    if (!fb_ok(fb))
+        return 0;
+    /* The colours in order of first sight, and an open-addressing table of 1 + their index there (0: empty slot),
+       grown when half full. */
+    size_t cap = 1024, n = 0, room = 256;
+    uint32_t *slot = calloc(cap, sizeof *slot), *seen = malloc(room * sizeof *seen);
+    if (!slot || !seen)
+        goto fail;
+    for (int y = 0; y < fb->height; y++)
+    {
+        const uint32_t *row = row_of(fb, y);
+        for (int x = 0; x < fb->width; x++)
+        {
+            const uint32_t p = (row[x] >> 24) ? row[x] : 0; /* every invisible pixel is the one colour 0 */
+            size_t i = mix32(p) & (cap - 1);
+            while (slot[i] && seen[slot[i] - 1] != p)
+                i = (i + 1) & (cap - 1);
+            if (slot[i])
+                continue;
+            if (n == room)
+            {
+                uint32_t *more = realloc(seen, room * 2 * sizeof *seen);
+                if (!more)
+                    goto fail;
+                seen = more, room *= 2;
+            }
+            seen[n++] = p;
+            slot[i] = (uint32_t)n;
+            if (n * 2 > cap)
+            {
+                uint32_t *bigger = calloc(cap * 2, sizeof *bigger);
+                if (!bigger)
+                    goto fail;
+                cap *= 2;
+                for (size_t k = 0; k < n; k++)
+                {
+                    size_t j = mix32(seen[k]) & (cap - 1);
+                    while (bigger[j])
+                        j = (j + 1) & (cap - 1);
+                    bigger[j] = (uint32_t)(k + 1);
+                }
+                free(slot);
+                slot = bigger;
+            }
+        }
+    }
+    if (colors)
+        memcpy(colors, seen, (n < max ? n : max) * sizeof *colors);
+    free(slot);
+    free(seen);
+    return n;
+fail:
+    free(slot);
+    free(seen);
+    return 0;
 }

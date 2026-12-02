@@ -1,7 +1,8 @@
 /*
  * test_image_ops.c - The whole-image transforms of image_ops.c, pixel by pixel, headless: crop and crop_extended,
  * resize nearest and bilinear, flips, quarter turns, trim bounds and region copy (overlapping ones included), each
- * also on a source whose stride is wider than its width and with out == src.
+ * also on a source whose stride is wider than its width and with out == src. Then colour and filters: tint, replace,
+ * colour key, alpha edges, outline, blurs, 3x3 kernels, height/edge/normal maps and the colour count.
  */
 #include "platform.h"
 
@@ -420,6 +421,312 @@ static void test_ignores_clip(void)
     framebuffer_free(&out);
 }
 
+/* ---- colour and filters ---- */
+
+static void fill_fb(Framebuffer *fb, int w, int h, uint32_t c)
+{
+    framebuffer_alloc(fb, w, h);
+    draw_clear(fb, c);
+}
+
+static void test_tint(void)
+{
+    Framebuffer fb;
+    fill_fb(&fb, 2, 1, 0xFF804020u);
+    fb.pixels[1] = 0x80FFFFFFu;
+    fb_tint(&fb, 0xFFFFFFFFu); /* white changes nothing */
+    CHECK(px(&fb, 0, 0) == 0xFF804020u && px(&fb, 1, 0) == 0x80FFFFFFu);
+    fb_tint(&fb, 0xFF808080u);
+    CHECK(px(&fb, 0, 0) == 0xFF402010u); /* 0x80 * 0x80 / 255 = 64.25 -> 0x40 */
+    CHECK(px(&fb, 1, 0) == 0x80808080u);
+    fb_tint(&fb, 0x80FFFFFFu); /* alpha fades */
+    CHECK(px(&fb, 0, 0) == 0x80402010u && px(&fb, 1, 0) == 0x40808080u);
+    framebuffer_free(&fb);
+
+    /* Strided: the padding is not touched. */
+    Framebuffer s = strided_tagged(3, 2);
+    fb_tint(&s, 0xFF000000u);
+    CHECK(px(&s, 2, 1) == 0xFF000000u && s.pixels[3] == 0xDEADBEEFu && s.pixels[s.stride + 3] == 0xDEADBEEFu);
+}
+
+static void test_replace_and_key(void)
+{
+    Framebuffer fb;
+    framebuffer_alloc(&fb, 5, 1);
+    const uint32_t in[5] = {0xFF102030u, 0xFF122030u, 0xFF132030u, 0xFD102030u, 0x00102030u};
+    memcpy(fb.pixels, in, sizeof in);
+    CHECK(fb_replace_color(&fb, 0xFF102030u, 0xFF0000FFu, 0) == 1);
+    CHECK(px(&fb, 0, 0) == 0xFF0000FFu && px(&fb, 1, 0) == 0xFF122030u);
+    memcpy(fb.pixels, in, sizeof in);
+    CHECK(fb_replace_color(&fb, 0xFF102030u, 0xFF0000FFu, 2) == 3); /* red +2 and alpha -2 in, red +3 out */
+    CHECK(px(&fb, 1, 0) == 0xFF0000FFu && px(&fb, 2, 0) == 0xFF132030u && px(&fb, 3, 0) == 0xFF0000FFu);
+    CHECK(px(&fb, 4, 0) == 0x00102030u); /* alpha differs by 255 */
+
+    const uint32_t mag[5] = {0xFFFF00FFu, 0xFFFE01FFu, 0xFFFD00FFu, 0x00FF00FFu, 0x80FF00FFu};
+    memcpy(fb.pixels, mag, sizeof mag);
+    CHECK(fb_color_key(&fb, 0xFFFF00FFu, 1) == 3); /* the invisible one is not counted, half alpha is keyed */
+    CHECK(px(&fb, 0, 0) == 0x00FF00FFu && px(&fb, 1, 0) == 0x00FE01FFu && px(&fb, 2, 0) == 0xFFFD00FFu);
+    CHECK(px(&fb, 4, 0) == 0x00FF00FFu);
+    CHECK(fb_color_key(&fb, 0x00FF00FFu, 0) == 0); /* the key's alpha does not matter, only visible pixels */
+    framebuffer_free(&fb);
+}
+
+static void test_fix_alpha_edges(void)
+{
+    Framebuffer fb;
+    framebuffer_alloc(&fb, 5, 1);
+    const uint32_t in[5] = {0xFFFF0000u, 0, 0x05000000u, 0x00123456u, 0xFF0000FFu};
+    memcpy(fb.pixels, in, sizeof in);
+    CHECK(fb_fix_alpha_edges(&fb, 0, 1));
+    CHECK(px(&fb, 0, 0) == 0xFFFF0000u && px(&fb, 1, 0) == 0x00FF0000u);
+    CHECK(px(&fb, 2, 0) == 0x05000000u); /* alpha 5 is above the threshold 0: solid, kept */
+    CHECK(px(&fb, 3, 0) == 0x00000000u); /* x = 2 and x = 4 tie at distance 1: the first seen (black) wins */
+
+    memcpy(fb.pixels, in, sizeof in);
+    CHECK(fb_fix_alpha_edges(&fb, 10, 1));
+    CHECK(px(&fb, 1, 0) == 0x00FF0000u && px(&fb, 3, 0) == 0x000000FFu);
+    CHECK(px(&fb, 2, 0) == 0x05000000u); /* alpha 5 is now under the threshold, and no solid pixel is within 1 */
+
+    /* Radius 1 cannot reach the middle; the whole-image flood does, from the first solid pixel queued. */
+    const uint32_t gap[5] = {0xFFFF0000u, 0, 0x00ABCDEFu, 0, 0xFF0000FFu};
+    memcpy(fb.pixels, gap, sizeof gap);
+    CHECK(fb_fix_alpha_edges(&fb, 0, 1));
+    CHECK(px(&fb, 2, 0) == 0x00ABCDEFu);
+    CHECK(fb_fix_alpha_edges(&fb, 0, 0));
+    CHECK(px(&fb, 2, 0) == 0x00FF0000u && px(&fb, 3, 0) == 0x000000FFu);
+    framebuffer_free(&fb);
+
+    /* Nothing solid: nothing changes. */
+    Framebuffer e;
+    fill_fb(&e, 3, 3, 0x00112233u);
+    CHECK(fb_fix_alpha_edges(&e, 0, 0) && fb_fix_alpha_edges(&e, 0, 2));
+    CHECK(px(&e, 1, 1) == 0x00112233u);
+    framebuffer_free(&e);
+}
+
+static void test_outline(void)
+{
+    const uint32_t C = 0xFF00FF00u, V = 0xFFFFFFFFu;
+    Framebuffer fb;
+    fill_fb(&fb, 5, 5, 0);
+    fb.pixels[2 * 5 + 2] = V;
+    fb.pixels[0] = 0x01000000u; /* barely visible: it counts */
+    CHECK(fb_outline(&fb, C, 1, false));
+    CHECK(px(&fb, 2, 1) == C && px(&fb, 1, 2) == C && px(&fb, 3, 2) == C && px(&fb, 2, 3) == C);
+    CHECK(px(&fb, 2, 2) == V && px(&fb, 1, 1) == 0 && px(&fb, 3, 3) == 0);
+    CHECK(px(&fb, 1, 0) == C && px(&fb, 0, 1) == C && px(&fb, 0, 0) == 0x01000000u);
+
+    framebuffer_free(&fb);
+    fill_fb(&fb, 5, 5, 0);
+    fb.pixels[2 * 5 + 2] = V;
+    CHECK(fb_outline(&fb, C, 1, true));
+    CHECK(px(&fb, 1, 1) == C && px(&fb, 3, 3) == C && px(&fb, 0, 0) == 0);
+
+    /* Thickness 2 on the sides only: a diamond. */
+    framebuffer_free(&fb);
+    fill_fb(&fb, 5, 5, 0);
+    fb.pixels[2 * 5 + 2] = V;
+    CHECK(fb_outline(&fb, C, 2, false));
+    int painted = 0;
+    for (int y = 0; y < 5; y++)
+        for (int x = 0; x < 5; x++)
+        {
+            const int d = abs(x - 2) + abs(y - 2);
+            CHECK(px(&fb, x, y) == (d == 0 ? V : d <= 2 ? C : 0u));
+            painted += px(&fb, x, y) == C;
+        }
+    CHECK(painted == 12);
+    CHECK(fb_outline(&fb, C, 0, false)); /* nothing to do */
+    framebuffer_free(&fb);
+}
+
+static void test_blur(void)
+{
+    Framebuffer fb;
+    framebuffer_alloc(&fb, 3, 1);
+    fb.pixels[0] = 0xFF000000u, fb.pixels[1] = 0xFFFFFFFFu, fb.pixels[2] = 0xFF000000u;
+    Framebuffer out = {0};
+    CHECK(fb_blur(&out, &fb, 1));
+    CHECK(out.width == 3 && out.height == 1);
+    CHECK(px(&out, 0, 0) == 0xFF555555u && px(&out, 1, 0) == 0xFF555555u && px(&out, 2, 0) == 0xFF555555u);
+    framebuffer_free(&out);
+
+    /* Premultiplied: the green hidden under alpha 0 does not reach the red. */
+    fb.pixels[0] = 0xFFFF0000u, fb.pixels[1] = 0x0000FF00u, fb.pixels[2] = 0x0000FF00u;
+    CHECK(fb_blur(&out, &fb, 1));
+    CHECK(px(&out, 0, 0) == 0xAAFF0000u && px(&out, 1, 0) == 0x55FF0000u && px(&out, 2, 0) == 0);
+    framebuffer_free(&out);
+
+    /* Radius 0 copies. */
+    CHECK(fb_blur(&out, &fb, 0));
+    CHECK(px(&out, 0, 0) == 0xFFFF0000u && px(&out, 1, 0) == 0);
+    framebuffer_free(&out);
+
+    /* out == src on an owned one. */
+    CHECK(fb_blur(&fb, &fb, 1));
+    CHECK(px(&fb, 0, 0) == 0xAAFF0000u);
+    framebuffer_free(&fb);
+
+    /* A flat colour stays exactly itself, from a strided source, with a big radius. */
+    Framebuffer s = strided_tagged(5, 4);
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 5; x++)
+            s.pixels[(size_t)y * s.stride + x] = 0xC8102030u;
+    CHECK(fb_blur(&out, &s, 7));
+    int same = 1;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 5; x++)
+            same &= px(&out, x, y) == 0xC8102030u;
+    CHECK(same);
+    framebuffer_free(&out);
+    CHECK(fb_gaussian_blur(&out, &s, 2.5f));
+    same = 1;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 5; x++)
+            same &= px(&out, x, y) == 0xC8102030u;
+    CHECK(same);
+    framebuffer_free(&out);
+}
+
+static void test_gaussian(void)
+{
+    Framebuffer fb, out = {0};
+    fill_fb(&fb, 9, 9, 0xFF000000u);
+    fb.pixels[4 * 9 + 4] = 0xFFFFFFFFu;
+    CHECK(fb_gaussian_blur(&out, &fb, 1.0f));
+    const uint32_t c = px(&out, 4, 4) & 0xFF, side = px(&out, 5, 4) & 0xFF, corner = px(&out, 5, 5) & 0xFF;
+    CHECK(c > side && side > corner && corner > 0);
+    /* sigma 1: centre weight 1 / (sum of e^(-i^2/2))^2 = 0.1592; times 255 = 40.6 */
+    CHECK(c >= 40 && c <= 41);
+    CHECK(px(&out, 3, 4) == px(&out, 5, 4) && px(&out, 4, 3) == px(&out, 4, 5) && px(&out, 4, 3) == px(&out, 5, 4));
+    CHECK(px(&out, 3, 3) == px(&out, 5, 5) && px(&out, 3, 5) == px(&out, 5, 3));
+    CHECK(px(&out, 0, 0) == 0xFF000000u); /* past 3 sigma */
+    CHECK((px(&out, 4, 4) >> 24) == 0xFF);
+    uint32_t total = 0;
+    for (int i = 0; i < 81; i++)
+        total += out.pixels[i] & 0xFF;
+    CHECK(total >= 245 && total <= 265); /* the light is spread, not lost (each pixel rounds on its own) */
+    framebuffer_free(&out);
+
+    CHECK(fb_gaussian_blur(&out, &fb, 0.0f)); /* no blur: a copy */
+    CHECK(px(&out, 4, 4) == 0xFFFFFFFFu && px(&out, 5, 4) == 0xFF000000u);
+    framebuffer_free(&out);
+    framebuffer_free(&fb);
+}
+
+static void test_kernels3(void)
+{
+    Framebuffer fb, out = {0};
+    fill_fb(&fb, 3, 3, 0x80646464u); /* grey 100, half alpha */
+    fb.pixels[4] = 0x40787878u;      /* centre 120 */
+    CHECK(fb_sharpen(&out, &fb));
+    CHECK(px(&out, 1, 1) == 0x40C8C8C8u); /* 5 * 120 - 4 * 100 = 200, its own alpha */
+    CHECK(px(&out, 1, 0) == 0x80505050u); /* 5 * 100 - 3 * 100 - 120 = 80 */
+    CHECK(px(&out, 0, 0) == 0x80646464u); /* corner: 5 * 100 - 4 * 100 */
+    framebuffer_free(&out);
+    framebuffer_free(&fb);
+
+    fill_fb(&fb, 2, 2, 0xFF3200FFu);
+    CHECK(fb_emboss(&out, &fb));
+    CHECK(px(&out, 0, 0) == 0xFFB280FFu && px(&out, 1, 1) == 0xFFB280FFu); /* flat: c + 128, clamped */
+    framebuffer_free(&out);
+    framebuffer_free(&fb);
+
+    fill_fb(&fb, 3, 1, 0xFF000000u);
+    fb.pixels[2] = 0xFFFFFFFFu;
+    CHECK(fb_sharpen(&fb, &fb)); /* out == src */
+    CHECK(px(&fb, 1, 0) == 0xFF000000u && px(&fb, 2, 0) == 0xFFFFFFFFu);
+    framebuffer_free(&fb);
+}
+
+static void test_height_edge_normal(void)
+{
+    Framebuffer fb, out = {0};
+    framebuffer_alloc(&fb, 4, 1);
+    fb.pixels[0] = 0xFFFFFFFFu, fb.pixels[1] = 0x80FFFFFFu, fb.pixels[2] = 0xFFFF0000u, fb.pixels[3] = 0x00FFFFFFu;
+    CHECK(fb_heightmap(&out, &fb));
+    CHECK(px(&out, 0, 0) == 0xFFFFFFFFu && px(&out, 1, 0) == 0xFF808080u);
+    CHECK(px(&out, 2, 0) == 0xFF4C4C4Cu); /* luma of red: 76.2 */
+    CHECK(px(&out, 3, 0) == 0xFF000000u); /* transparent is the ground */
+    framebuffer_free(&out);
+    framebuffer_free(&fb);
+
+    /* A step: black on the left column, white on the rest. */
+    fill_fb(&fb, 4, 3, 0xFFFFFFFFu);
+    for (int y = 0; y < 3; y++)
+        fb.pixels[y * 4] = 0xFF000000u;
+    CHECK(fb_edge(&out, &fb));
+    for (int y = 0; y < 3; y++)
+    {
+        CHECK(px(&out, 0, y) == 0xFFFFFFFFu && px(&out, 1, y) == 0xFFFFFFFFu); /* gx = 1020, clamped */
+        CHECK(px(&out, 2, y) == 0xFF000000u && px(&out, 3, y) == 0xFF000000u);
+    }
+    framebuffer_free(&out);
+
+    CHECK(fb_normal_map(&out, &fb, 1.0f));
+    CHECK(px(&out, 3, 1) == 0xFF8080FFu); /* flat */
+    const uint32_t n = px(&out, 1, 1);
+    CHECK(((n >> 16) & 0xFF) < 0x80 && ((n >> 8) & 0xFF) == 0x80); /* climbing right: leans left */
+    framebuffer_free(&out);
+    framebuffer_free(&fb);
+
+    /* Climbing down the image leans up: green above the middle (OpenGL). */
+    fill_fb(&fb, 3, 4, 0xFFFFFFFFu);
+    for (int x = 0; x < 3; x++)
+        fb.pixels[x] = 0xFF000000u;
+    CHECK(fb_normal_map(&out, &fb, 2.0f));
+    const uint32_t m = px(&out, 1, 1);
+    CHECK(((m >> 8) & 0xFF) > 0x80 && ((m >> 16) & 0xFF) == 0x80);
+    /* Unit length: x^2 + y^2 + z^2 = 1 within the byte rounding. */
+    const int ny = (int)((m >> 8) & 0xFF) * 2 - 255, nz = (int)(m & 0xFF) * 2 - 255;
+    const int len2 = ny * ny + nz * nz;
+    CHECK(len2 > 255 * 255 - 1100 && len2 < 255 * 255 + 1100);
+    framebuffer_free(&out);
+    CHECK(fb_normal_map(&out, &fb, 0.0f)); /* no strength: all flat */
+    CHECK(px(&out, 1, 1) == 0xFF8080FFu);
+    framebuffer_free(&out);
+    framebuffer_free(&fb);
+}
+
+static void test_count_colors(void)
+{
+    Framebuffer fb;
+    framebuffer_alloc(&fb, 3, 2);
+    const uint32_t in[6] = {0xFFFFFFFFu, 0xFF000000u, 0x00123456u, 0xFFFFFFFFu, 0x00000000u, 0x80FF0000u};
+    memcpy(fb.pixels, in, sizeof in);
+    uint32_t pal[8] = {0};
+    CHECK(fb_count_colors(&fb, pal, 8) == 4);
+    CHECK(pal[0] == 0xFFFFFFFFu && pal[1] == 0xFF000000u && pal[2] == 0 && pal[3] == 0x80FF0000u);
+    uint32_t two[3] = {1, 1, 1};
+    CHECK(fb_count_colors(&fb, two, 2) == 4);
+    CHECK(two[0] == 0xFFFFFFFFu && two[1] == 0xFF000000u && two[2] == 1);
+    CHECK(fb_count_colors(&fb, NULL, 0) == 4);
+    framebuffer_free(&fb);
+
+    /* Every pixel its own colour: the table grows many times. */
+    Framebuffer big;
+    framebuffer_alloc(&big, 200, 100);
+    for (int i = 0; i < 200 * 100; i++)
+        big.pixels[i] = 0xFF000000u | (uint32_t)i * 37u;
+    CHECK(fb_count_colors(&big, NULL, 0) == 20000);
+    framebuffer_free(&big);
+
+    Framebuffer s = strided_tagged(4, 3);
+    CHECK(fb_count_colors(&s, NULL, 0) == 12); /* the padding is not a colour */
+}
+
+static void test_bad_input(void)
+{
+    Framebuffer none = {0}, out = {0};
+    fb_tint(&none, 0);
+    CHECK(fb_replace_color(&none, 0, 1, 0) == 0 && fb_color_key(NULL, 0, 0) == 0);
+    CHECK(!fb_fix_alpha_edges(&none, 0, 0) && !fb_outline(NULL, 0, 1, false));
+    CHECK(!fb_blur(&out, &none, 1) && !fb_gaussian_blur(NULL, &none, 1) && !fb_sharpen(&out, NULL));
+    CHECK(!fb_emboss(&out, &none) && !fb_heightmap(&out, &none) && !fb_edge(&out, &none));
+    CHECK(!fb_normal_map(&out, &none, 1) && fb_count_colors(&none, NULL, 0) == 0);
+    CHECK(out.pixels == NULL);
+}
+
 int main(void)
 {
     test_crop();
@@ -431,6 +738,16 @@ int main(void)
     test_trim_bounds();
     test_copy_region();
     test_ignores_clip();
+    test_tint();
+    test_replace_and_key();
+    test_fix_alpha_edges();
+    test_outline();
+    test_blur();
+    test_gaussian();
+    test_kernels3();
+    test_height_edge_normal();
+    test_count_colors();
+    test_bad_input();
     printf("test_image_ops: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

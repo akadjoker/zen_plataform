@@ -329,7 +329,16 @@ if (fb_trim_bounds(&spr, 0, &x, &y, &w, &h)) // the box of the visible pixels
 fb_resize(&spr, &spr, spr.width * 4, spr.height * 4, SCALE_NEAREST);
 fb_rotate90(&spr, &spr, 1);                  // a quarter turn clockwise
 fb_flip_h(&spr);
+fb_color_key(&spr, 0xFFFF00FF, 8);           // magenta background out
+fb_fix_alpha_edges(&spr, 0, 0);              // hidden colour = nearest edge: no dark fringe later
+fb_outline(&spr, 0xFF202020, 1, false);      // 1 px dark outline on the transparent side
+fb_gaussian_blur(&spr, &spr, 1.5f);          // sigma in pixels, premultiplied alpha
 framebuffer_save_png(&spr, "hero_big.png");
+uint32_t pal[256];
+size_t ncolours = fb_count_colors(&spr, pal, 256); // distinct colours, first 256 in pal
+Framebuffer nm;
+fb_normal_map(&nm, &spr, 2.0f);              // OpenGL normals from luma x alpha
+framebuffer_free(&nm);
 framebuffer_free(&spr);
 ```
 
@@ -407,7 +416,9 @@ src/
   vulkan_internal.h       the few Vulkan declarations the backends use
   draw2d.c                software rasterizer over Framebuffer
   image.c                 BMP load/save
-  image_ops.c             crop, resize, flip, rotate90, trim bounds, region copy
+  image_ops.c             crop, resize, flip, rotate90, trim bounds, region copy;
+                          tint, replace/key colour, alpha edges, outline, blurs,
+                          sharpen, emboss, edge, height/normal map, colour count
   os.c                    filesystem and path utilities
   os_backend.h            asset-hook interface for Android/web
 tests/
@@ -435,7 +446,7 @@ tests/
   test_draw2d.c           rasterizer tests (nearest + bilinear blit)
   test_fs.c               filesystem round-trip tests
   test_image.c            BMP read/write round-trip
-  test_image_ops.c        image transforms, pixel by pixel
+  test_image_ops.c        image transforms, colour and filters, pixel by pixel
 examples/
   hello_x11.c             minimal GL example
   clipboard_web.c         the web backend's paste, copy and cut and its text keys, in a page (tests/web/run_clip_web.js)
