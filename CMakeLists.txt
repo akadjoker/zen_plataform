@@ -28,7 +28,61 @@ set(PLATFORM_LINUX_BACKEND "x11" CACHE STRING "Window system backend on Unix: x1
 set_property(CACHE PLATFORM_LINUX_BACKEND PROPERTY STRINGS x11 wayland)
 # BUILD_SHARED_LIBS (CMake builtin): ON -> .so/.dll, OFF -> .a/.lib
 
-set(CORE_SRC src/core.c src/gesture.c src/log.c src/library.c src/thread.c src/dialog.c src/preedit.c src/vulkan.c src/clipboard.c src/png.c src/error.c src/crash.c src/gamepad.c src/io.c src/os.c src/draw2d.c src/image.c src/image_ops.c src/glad.c)
+# Sanitizers wire into every target through these interface flags. ASan + UBSan
+# catch the lifetime and signed-overflow bugs this kind of code attracts.
+add_library(platform_sanitize INTERFACE)
+if(PLATFORM_SANITIZE)
+    if(MSVC)
+        target_compile_options(platform_sanitize INTERFACE /fsanitize=address)
+    else()
+        target_compile_options(platform_sanitize INTERFACE
+            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_link_options(platform_sanitize INTERFACE
+            -fsanitize=address,undefined)
+    endif()
+endif()
+# The images with no window: the software raster (draw2d), PNG/BMP, the image operations, and the files and errors they use.
+# platform_image is them alone, for a program that draws and saves images and never opens a window (the zenpy image
+# module, a command-line tool); the static platform links it, the shared one takes the objects in.
+set(IMAGE_SRC src/draw2d.c src/image.c src/image_ops.c src/png.c src/io.c src/os.c src/error.c src/log.c)
+if(WIN32)
+    list(APPEND IMAGE_SRC src/io_win32.c src/fs_win32.c src/win32_util.c)
+else()
+    list(APPEND IMAGE_SRC src/io_posix.c src/fs_posix.c)
+endif()
+add_library(platform_image_objects OBJECT ${IMAGE_SRC})
+target_include_directories(platform_image_objects PUBLIC include PRIVATE src)
+target_compile_features(platform_image_objects PUBLIC c_std_11)
+set_target_properties(platform_image_objects PROPERTIES C_VISIBILITY_PRESET hidden POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+    target_compile_options(platform_image_objects PRIVATE -ffunction-sections -fdata-sections)
+endif()
+if(MSVC)
+    target_compile_options(platform_image_objects PUBLIC /utf-8)
+    target_compile_definitions(platform_image_objects PUBLIC _CRT_SECURE_NO_WARNINGS)
+endif()
+if(BUILD_SHARED_LIBS)
+    target_compile_definitions(platform_image_objects PRIVATE platform_EXPORTS) # into the shared platform: export
+else()
+    target_compile_definitions(platform_image_objects PUBLIC PLATFORM_STATIC)
+endif()
+add_library(platform_image STATIC $<TARGET_OBJECTS:platform_image_objects>)
+target_link_libraries(platform_image_objects PUBLIC platform_sanitize)
+target_link_libraries(platform_image PUBLIC platform_sanitize)
+target_include_directories(platform_image PUBLIC include)
+target_compile_features(platform_image PUBLIC c_std_11)
+target_compile_definitions(platform_image PUBLIC PLATFORM_STATIC)
+if(WIN32)
+    target_link_libraries(platform_image PUBLIC shell32)
+endif()
+
+# Only the images: no window backend, no X11, Wayland or GL to find (a headless or command-line build).
+option(PLATFORM_IMAGE_ONLY "Configure only platform_image (no window backend)" OFF)
+if(PLATFORM_IMAGE_ONLY)
+    return()
+endif()
+
+set(CORE_SRC src/core.c src/gesture.c src/library.c src/thread.c src/dialog.c src/preedit.c src/vulkan.c src/clipboard.c src/crash.c src/gamepad.c src/glad.c)
 if(UNIX AND NOT APPLE AND NOT ANDROID AND NOT EMSCRIPTEN AND NOT PLATFORM_USE_FAKE)
     list(APPEND CORE_SRC src/gamepad_evdev.c)
 elseif(WIN32 AND NOT PLATFORM_USE_FAKE)
@@ -37,9 +91,9 @@ else()
     list(APPEND CORE_SRC src/gamepad_stub.c)
 endif()
 if(WIN32)
-    list(APPEND CORE_SRC src/io_win32.c src/fs_win32.c src/process_win32.c src/win32_util.c)
+    list(APPEND CORE_SRC src/process_win32.c)
 else()
-    list(APPEND CORE_SRC src/io_posix.c src/fs_posix.c src/process_posix.c)
+    list(APPEND CORE_SRC src/process_posix.c)
 endif()
 
 if(PLATFORM_USE_FAKE)
@@ -83,7 +137,15 @@ else()
     message(FATAL_ERROR "Unsupported platform")
 endif()
 
-add_library(platform ${CORE_SRC} ${BACKEND_SRC})
+if(BUILD_SHARED_LIBS)
+    # the shared library exports the image functions itself
+    add_library(platform ${CORE_SRC} ${BACKEND_SRC} $<TARGET_OBJECTS:platform_image_objects>)
+else()
+    # static: the images stay in platform_image, so a program that links both (a window and the zenpy image module)
+    # has one copy of them
+    add_library(platform ${CORE_SRC} ${BACKEND_SRC})
+    target_link_libraries(platform PUBLIC platform_image)
+endif()
 target_include_directories(platform PUBLIC include PRIVATE src)
 target_compile_features(platform PUBLIC c_std_11)
 if(EMSCRIPTEN)
@@ -154,19 +216,6 @@ if(NOT PLATFORM_USE_FAKE AND (EMSCRIPTEN OR ANDROID OR UNIX OR WIN32))
     endif()
 endif()
 
-# Sanitizers wire into every target through these interface flags. ASan + UBSan
-# catch the lifetime and signed-overflow bugs this kind of code attracts.
-add_library(platform_sanitize INTERFACE)
-if(PLATFORM_SANITIZE)
-    if(MSVC)
-        target_compile_options(platform_sanitize INTERFACE /fsanitize=address)
-    else()
-        target_compile_options(platform_sanitize INTERFACE
-            -fsanitize=address,undefined -fno-omit-frame-pointer -g)
-        target_link_options(platform_sanitize INTERFACE
-            -fsanitize=address,undefined)
-    endif()
-endif()
 target_link_libraries(platform PUBLIC platform_sanitize)
 # Every function and every datum in a section of its own, and the linker drops the sections nothing reaches: the shared
 # library goes from 356 kB to 192 kB (what a minimal window program pulls out of the static one, from 130 kB to 78 kB) with the
