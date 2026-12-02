@@ -809,6 +809,16 @@ extern "C"
     PLATFORM_API bool framebuffer_load_bmp(Framebuffer *fb, const char *path); /* 24/32-bit BI_RGB */
     PLATFORM_API bool framebuffer_save_bmp(const Framebuffer *fb, const char *path);
 
+    /* PNG: load any bit depth or colour type (up to 8192 x 8192) into 0xAARRGGBB, save
+       as RGBA8 compressed (per-line filters + deflate). On failure fb is left as it was.
+       framebuffer_load_image takes a PNG or a BMP, chosen by the bytes of the file, not
+       by its name. framebuffer_encode_png returns a malloc'd PNG (free with free). */
+    PLATFORM_API bool framebuffer_load_png(Framebuffer *fb, const char *path);
+    PLATFORM_API bool framebuffer_save_png(const Framebuffer *fb, const char *path);
+    PLATFORM_API bool framebuffer_load_image(Framebuffer *fb, const char *path);
+    PLATFORM_API uint8_t *framebuffer_encode_png(const Framebuffer *fb, size_t *out_size);
+    PLATFORM_API bool framebuffer_decode_png(Framebuffer *fb, const void *data, size_t size);
+
     /* ========================================================================== */
     /*  Geometry                                                                  */
     /* ========================================================================== */

@@ -312,3 +312,352 @@ bool png_decode(const void *data, size_t size, Framebuffer *out)
     stbi_image_free(rgba);
     return true;
 }
+
+/* ---- compressed encoder (for files) ----
+   png_encode stores the pixels as they are (the clipboard wants speed, not size). For files the scanlines go through
+   the PNG filter that leaves the smallest sum of bytes (as signed), then deflate: LZ77 over a 32 KB window with hash
+   chains and the fixed Huffman codes of RFC 1951 3.2.6. No libm, no third-party code. */
+
+typedef struct
+{
+    uint8_t *buf;
+    size_t len, cap;
+    uint32_t bits;
+    int nbits;
+    bool fail;
+} BitOut;
+
+static void bo_byte(BitOut *o, uint8_t v)
+{
+    if (o->fail)
+        return;
+    if (o->len == o->cap)
+    {
+        size_t cap = o->cap ? o->cap * 2 : 4096;
+        uint8_t *b = realloc(o->buf, cap);
+        if (!b)
+        {
+            o->fail = true;
+            return;
+        }
+        o->buf = b;
+        o->cap = cap;
+    }
+    o->buf[o->len++] = v;
+}
+
+/* n <= 16 bits, LSB first (deflate's order for everything but Huffman codes, which come reversed) */
+static void bo_put(BitOut *o, uint32_t v, int n)
+{
+    o->bits |= v << o->nbits;
+    o->nbits += n;
+    while (o->nbits >= 8)
+    {
+        bo_byte(o, (uint8_t)o->bits);
+        o->bits >>= 8;
+        o->nbits -= 8;
+    }
+}
+
+static uint32_t bits_rev(uint32_t c, int n)
+{
+    uint32_t r = 0;
+    while (n--)
+    {
+        r = (r << 1) | (c & 1);
+        c >>= 1;
+    }
+    return r;
+}
+
+static void put_fixed(BitOut *o, int s)
+{
+    if (s < 144)
+        bo_put(o, bits_rev(0x30u + (uint32_t)s, 8), 8);
+    else if (s < 256)
+        bo_put(o, bits_rev(0x190u + (uint32_t)(s - 144), 9), 9);
+    else if (s < 280)
+        bo_put(o, bits_rev((uint32_t)(s - 256), 7), 7);
+    else
+        bo_put(o, bits_rev(0xC0u + (uint32_t)(s - 280), 8), 8);
+}
+
+static const uint16_t k_len_base[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+                                        31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const uint8_t k_len_extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+                                        2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const uint16_t k_dist_base[30] = {1,    2,    3,    4,    5,    7,     9,     13,    17,  25,
+                                         33,   49,   65,   97,   129,  193,   257,   385,   513, 769,
+                                         1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const uint8_t k_dist_extra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+                                         6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+static void put_match(BitOut *o, int len, int dist)
+{
+    int i = 28;
+    while (k_len_base[i] > len)
+        i--;
+    put_fixed(o, 257 + i);
+    if (k_len_extra[i])
+        bo_put(o, (uint32_t)(len - k_len_base[i]), k_len_extra[i]);
+    int d = 29;
+    while (k_dist_base[d] > dist)
+        d--;
+    bo_put(o, bits_rev((uint32_t)d, 5), 5);
+    if (k_dist_extra[d])
+        bo_put(o, (uint32_t)(dist - k_dist_base[d]), k_dist_extra[d]);
+}
+
+#define LZ_WSIZE 32768
+#define LZ_HSIZE 32768
+#define LZ_CHAIN 64
+
+static uint32_t lz_hash(const uint8_t *p)
+{
+    return (((uint32_t)p[0] << 10) ^ ((uint32_t)p[1] << 5) ^ p[2]) & (LZ_HSIZE - 1);
+}
+
+/* zlib stream of d[0..n): header, one fixed-Huffman block, Adler-32. NULL when out of memory. */
+static uint8_t *zlib_compress(const uint8_t *d, size_t n, size_t *out_len)
+{
+    int32_t *head = malloc(sizeof(int32_t) * LZ_HSIZE);
+    int32_t *prev = malloc(sizeof(int32_t) * LZ_WSIZE);
+    BitOut o = {0};
+    if (!head || !prev)
+    {
+        free(head);
+        free(prev);
+        return NULL;
+    }
+    for (size_t i = 0; i < LZ_HSIZE; i++)
+        head[i] = -1;
+
+    bo_byte(&o, 0x78);
+    bo_byte(&o, 0x01);
+    bo_put(&o, 1, 1); /* BFINAL */
+    bo_put(&o, 1, 2); /* BTYPE = 01, fixed Huffman */
+
+    size_t i = 0;
+    while (i < n && !o.fail)
+    {
+        int best = 0, dist = 0;
+        if (i + 3 <= n)
+        {
+            size_t maxl = n - i < 258 ? n - i : 258;
+            int32_t j = head[lz_hash(d + i)];
+            for (int chain = LZ_CHAIN; j >= 0 && i - (size_t)j <= LZ_WSIZE && chain; chain--)
+            {
+                const uint8_t *a = d + i, *b = d + j;
+                size_t l = 0;
+                while (l < maxl && a[l] == b[l])
+                    l++;
+                if ((int)l > best)
+                {
+                    best = (int)l;
+                    dist = (int)(i - (size_t)j);
+                    if (l == maxl)
+                        break;
+                }
+                int32_t nj = prev[j & (LZ_WSIZE - 1)];
+                if (nj >= j) /* a slot overwritten by a newer position: the chain ends here */
+                    break;
+                j = nj;
+            }
+        }
+        size_t step = best >= 3 ? (size_t)best : 1;
+        if (best >= 3)
+            put_match(&o, best, dist);
+        else
+            put_fixed(&o, d[i]);
+        for (size_t k = 0; k < step; k++, i++)
+            if (i + 3 <= n)
+            {
+                uint32_t h = lz_hash(d + i);
+                prev[i & (LZ_WSIZE - 1)] = head[h];
+                head[h] = (int32_t)i;
+            }
+    }
+    put_fixed(&o, 256);
+    if (o.nbits)
+        bo_put(&o, 0, 8 - o.nbits);
+
+    uint32_t a = 1, b = 0;
+    for (size_t p = 0; p < n;)
+    {
+        size_t k = n - p < 5552 ? n - p : 5552;
+        while (k--)
+        {
+            a += d[p++];
+            b += a;
+        }
+        a %= 65521u;
+        b %= 65521u;
+    }
+    uint32_t ad = (b << 16) | a;
+    bo_byte(&o, (uint8_t)(ad >> 24));
+    bo_byte(&o, (uint8_t)(ad >> 16));
+    bo_byte(&o, (uint8_t)(ad >> 8));
+    bo_byte(&o, (uint8_t)ad);
+
+    free(head);
+    free(prev);
+    if (o.fail)
+    {
+        free(o.buf);
+        return NULL;
+    }
+    *out_len = o.len;
+    return o.buf;
+}
+
+static int iabs(int v)
+{
+    return v < 0 ? -v : v;
+}
+
+static uint8_t paeth(int a, int b, int c)
+{
+    int p = a + b - c, pa = iabs(p - a), pb = iabs(p - b), pc = iabs(p - c);
+    return (uint8_t)(pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+}
+
+/* Filter type f of one scanline (RGBA bytes cur, the one above up or NULL) into out[0..len). */
+static void filter_line(int f, const uint8_t *cur, const uint8_t *up, size_t len, uint8_t *out)
+{
+    for (size_t x = 0; x < len; x++)
+    {
+        int a = x >= 4 ? cur[x - 4] : 0, b = up ? up[x] : 0, c = up && x >= 4 ? up[x - 4] : 0;
+        int v = cur[x];
+        switch (f)
+        {
+        case 1: v -= a; break;
+        case 2: v -= b; break;
+        case 3: v -= (a + b) >> 1; break;
+        case 4: v -= paeth(a, b, c); break;
+        default: break;
+        }
+        out[x] = (uint8_t)v;
+    }
+}
+
+uint8_t *png_encode_compressed(const Framebuffer *fb, size_t *out_size)
+{
+    if (!fb || !fb->pixels || fb->width <= 0 || fb->height <= 0 || !out_size)
+        return NULL;
+    if (!g_crc_ready)
+        crc_init();
+    size_t w = (size_t)fb->width, h = (size_t)fb->height, len = w * 4, row = 1 + len;
+    if (h > 0x7FFFFFFFu / row)
+        return NULL;
+    uint8_t *raw = malloc(row * h);
+    uint8_t *lines = malloc(len * 2); /* this scanline and the one above, as RGBA */
+    uint8_t *trial = malloc(len);
+    if (!raw || !lines || !trial)
+    {
+        free(raw);
+        free(lines);
+        free(trial);
+        return NULL;
+    }
+    for (size_t y = 0; y < h; y++)
+    {
+        uint8_t *cur = lines + (y & 1) * len, *up = y ? lines + ((y - 1) & 1) * len : NULL;
+        const uint32_t *px = fb->pixels + y * (size_t)fb->stride;
+        for (size_t x = 0; x < w; x++)
+        {
+            uint32_t c = px[x];
+            cur[x * 4] = (uint8_t)(c >> 16);
+            cur[x * 4 + 1] = (uint8_t)(c >> 8);
+            cur[x * 4 + 2] = (uint8_t)c;
+            cur[x * 4 + 3] = (uint8_t)(c >> 24);
+        }
+        uint8_t *dst = raw + y * row;
+        size_t best_sum = (size_t)-1;
+        for (int f = 0; f < 5; f++)
+        {
+            filter_line(f, cur, up, len, trial);
+            size_t sum = 0;
+            for (size_t x = 0; x < len; x++)
+                sum += (size_t)iabs((int8_t)trial[x]);
+            if (sum < best_sum)
+            {
+                best_sum = sum;
+                dst[0] = (uint8_t)f;
+                memcpy(dst + 1, trial, len);
+            }
+        }
+    }
+    free(lines);
+    free(trial);
+
+    size_t zlen = 0;
+    uint8_t *z = zlib_compress(raw, row * h, &zlen);
+    free(raw);
+    if (!z || zlen > 0x7FFFFFFFu)
+    {
+        free(z);
+        return NULL;
+    }
+    uint8_t *file = malloc(8 + 25 + (12 + zlen) + 12);
+    if (!file)
+    {
+        free(z);
+        return NULL;
+    }
+    uint8_t *p = file;
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    memcpy(p, sig, 8);
+    p += 8;
+    uint8_t ihdr[13];
+    put_be32(ihdr, (uint32_t)w);
+    put_be32(ihdr + 4, (uint32_t)h);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    ihdr[10] = ihdr[11] = ihdr[12] = 0;
+    p = put_chunk(p, "IHDR", ihdr, 13);
+    p = put_chunk(p, "IDAT", z, zlen);
+    p = put_chunk(p, "IEND", NULL, 0);
+    free(z);
+    *out_size = (size_t)(p - file);
+    return file;
+}
+
+/* ---- public API: PNG files and memory ---- */
+
+uint8_t *framebuffer_encode_png(const Framebuffer *fb, size_t *out_size)
+{
+    return png_encode_compressed(fb, out_size);
+}
+
+bool framebuffer_decode_png(Framebuffer *fb, const void *data, size_t size)
+{
+    if (!fb)
+        return false;
+    Framebuffer tmp = {0};
+    if (!png_decode(data, size, &tmp))
+        return false;
+    *fb = tmp;
+    return true;
+}
+
+bool framebuffer_load_png(Framebuffer *fb, const char *path)
+{
+    size_t size = 0;
+    uint8_t *data = path ? file_read(path, &size) : NULL;
+    if (!data)
+        return false;
+    bool ok = framebuffer_decode_png(fb, data, size);
+    free(data);
+    return ok;
+}
+
+bool framebuffer_save_png(const Framebuffer *fb, const char *path)
+{
+    size_t size = 0;
+    uint8_t *data = path ? png_encode_compressed(fb, &size) : NULL;
+    if (!data)
+        return false;
+    bool ok = file_write(path, data, size);
+    free(data);
+    return ok;
+}

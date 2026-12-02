@@ -102,7 +102,7 @@ if(NOT WIN32)
 endif()
 target_link_libraries(test_library PRIVATE ${CMAKE_DL_LIBS})
 add_unit_test(test_draw2d src/draw2d.c)
-add_unit_test(test_image src/draw2d.c src/image.c ${FS_SRC})
+add_unit_test(test_image src/draw2d.c src/image.c src/png.c ${FS_SRC})
 
 
 # The regression inputs of the fuzz targets (tests/fuzz): the entry point libFuzzer calls, fed every file of a corpus
