@@ -717,6 +717,142 @@ InputSource window_get_input_source(PlatformWindow *w)
     return w ? w->core.in.source : INPUT_SOURCE_SYSTEM;
 }
 
+/* ---- window_inject_*: the program's input, for a window on INPUT_SOURCE_MANUAL ---- */
+
+static bool inject(PlatformWindow *w, const Event *ev)
+{
+    return w && w->core.in.source == INPUT_SOURCE_MANUAL && inject_add(w, ev);
+}
+
+static bool is_scalar(uint32_t cp)
+{
+    return cp && cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF);
+}
+
+/* The next codepoint of a UTF-8 string, which s then points past; false for what is not well formed (a stray or cut byte, an
+   overlong form, a surrogate, past U+10FFFF). */
+static bool utf8_next(const unsigned char **s, uint32_t *cp)
+{
+    static const uint32_t least[] = {0, 0x80, 0x800, 0x10000};
+    const unsigned char *p = *s;
+    if (p[0] >= 0xF5 || (p[0] >= 0x80 && p[0] < 0xC2)) /* a continuation byte, an overlong lead, past U+10FFFF */
+        return false;
+    int n = (p[0] >= 0xC0) + (p[0] >= 0xE0) + (p[0] >= 0xF0);
+    uint32_t c = n ? p[0] & (0x3F >> n) : p[0];
+    for (int i = 1; i <= n; i++)
+    {
+        if ((p[i] & 0xC0) != 0x80) /* the NUL that ends the string too soon is one of these */
+            return false;
+        c = c << 6 | (p[i] & 0x3F);
+    }
+    if (c < least[n] || !is_scalar(c))
+        return false;
+    *s = p + n + 1;
+    *cp = c;
+    return true;
+}
+
+bool window_inject_mouse_move(PlatformWindow *w, int x, int y)
+{
+    Event e = {.type = EVENT_MOUSE_MOVE};
+    e.data.mouse.x = x;
+    e.data.mouse.y = y;
+    return inject(w, &e);
+}
+
+bool window_inject_mouse_button(PlatformWindow *w, int button, bool down)
+{
+    if (button < 0 || button >= MOUSE_BUTTON_MAX)
+        return false;
+    Event e = {.type = EVENT_MOUSE_BUTTON}; /* the position is the pointer's when it is delivered, see inject_drain */
+    e.data.mouse.button = button;
+    e.data.mouse.down = down;
+    return inject(w, &e);
+}
+
+bool window_inject_wheel(PlatformWindow *w, float dx, float dy)
+{
+    if (dx - dx != 0 || dy - dy != 0) /* NaN and infinity do not subtract to zero */
+        return false;
+    Event e = {.type = EVENT_MOUSE_WHEEL};
+    e.data.wheel.x = dx;
+    e.data.wheel.y = dy;
+    return inject(w, &e);
+}
+
+bool window_inject_key(PlatformWindow *w, int key, bool down, int mods)
+{
+    if (key <= 0 || key >= KEY_MAX)
+        return false;
+    Event e = {.type = EVENT_KEY}; /* no scancode: the backends have no way to say a KEY_*'s */
+    e.data.key.key = key;
+    e.data.key.down = down;
+    e.data.key.mods = mods;
+    return inject(w, &e);
+}
+
+bool window_inject_char(PlatformWindow *w, uint32_t codepoint)
+{
+    if (!is_scalar(codepoint) || !w || w->core.in.text_input_off)
+        return false;
+    Event e = {.type = EVENT_CHAR};
+    e.data.codepoint = codepoint;
+    return inject(w, &e);
+}
+
+bool window_inject_text(PlatformWindow *w, const char *utf8)
+{
+    if (!w || !utf8 || w->core.in.source != INPUT_SOURCE_MANUAL || w->core.in.text_input_off)
+        return false;
+    int n = 0;
+    uint32_t cp;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; n++)
+        if (!utf8_next(&p, &cp))
+            return false;
+    if (!inject_room(w, n)) /* all of it or none */
+        return false;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p;)
+    {
+        utf8_next(&p, &cp);
+        Event e = {.type = EVENT_CHAR};
+        e.data.codepoint = cp;
+        inject_add(w, &e);
+    }
+    return true;
+}
+
+bool window_inject_drop(PlatformWindow *w, const char *const *paths, int count)
+{
+    if (!w || w->core.in.source != INPUT_SOURCE_MANUAL || !paths || count <= 0 || count > INJECT_MAX)
+        return false;
+    size_t bytes = (size_t)count * sizeof(char *);
+    for (int i = 0; i < count; i++)
+    {
+        if (!paths[i])
+            return false;
+        bytes += strlen(paths[i]) + 1;
+    }
+    /* One block, the array and then the strings, so that one free lets it go; the window keeps it until the next drop. */
+    const char **block = malloc(bytes);
+    if (!block)
+        return false;
+    char *at = (char *)(block + count);
+    for (int i = 0; i < count; i++)
+    {
+        size_t len = strlen(paths[i]) + 1;
+        memcpy(at, paths[i], len);
+        block[i] = at;
+        at += len;
+    }
+    Event e = {.type = EVENT_WINDOW_DROP};
+    e.data.drop.count = count;
+    e.data.drop.paths = block;
+    if (inject_add(w, &e))
+        return true;
+    free(block);
+    return false;
+}
+
 /* ========================================================================== */
 /*  Lifecycle                                                                 */
 /* ========================================================================== */

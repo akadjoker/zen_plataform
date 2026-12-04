@@ -273,6 +273,16 @@ extern "C"
     PLATFORM_API void window_set_input_source(PlatformWindow *w, InputSource source);
     PLATFORM_API InputSource window_get_input_source(PlatformWindow *w);
 
+    /* The program's input, for a window on INPUT_SOURCE_MANUAL; each returns false when it is not, or when an argument
+       cannot be used. Coordinates are the window's screen coordinates, as in EVENT_MOUSE_MOVE. */
+    PLATFORM_API bool window_inject_mouse_move(PlatformWindow *w, int x, int y);
+    PLATFORM_API bool window_inject_mouse_button(PlatformWindow *w, int button, bool down);
+    PLATFORM_API bool window_inject_wheel(PlatformWindow *w, float dx, float dy);
+    PLATFORM_API bool window_inject_key(PlatformWindow *w, int key, bool down, int mods);
+    PLATFORM_API bool window_inject_char(PlatformWindow *w, uint32_t codepoint);
+    PLATFORM_API bool window_inject_text(PlatformWindow *w, const char *utf8);
+    PLATFORM_API bool window_inject_drop(PlatformWindow *w, const char *const *paths, int count);
+
     /* ========================================================================== */
     /*  Lifecycle                                                                 */
     /* ========================================================================== */
