@@ -1,0 +1,65 @@
+# Tarefa: a fonte dos eventos de entrada (sistema ou manual) e a API de injecção
+
+Ramo `input-source` a partir do `main`. O merge no `main` faz-se depois da revisão.
+
+## Para que serve
+Um programa (o animator, por MCP) quer conduzir a sua própria janela: mexer o rato, clicar, escrever, rodar a roda e largar ficheiros. Tudo tem de passar pelo mesmo caminho dos eventos verdadeiros, para que o iGUI e as aplicações não mudem nada. Hoje os testes de UI usam o XTest em cima do Xvfb, que só existe no X11 e depende do tempo.
+
+## O que já existe (não é preciso procurar outra vez)
+- Todos os backends entregam cada evento ao `core_push_event` (`src/core.c:335`). É lá que se actualiza o `InputState` (botões, teclas, posição do rato e as transições pressed/released) e que o evento entra na fila da frame.
+- O backend falso tem `fake_inject_event`, `fake_key`, `fake_key_text`, `fake_mouse_move`, `fake_mouse_button(_at)` e `fake_wheel` (`src/backend_fake.c:632` em diante, `src/backend_fake.h`). Nos testes, **fazem de rato e teclado do sistema**.
+- O `InputState` já tem um campo `synth` (`src/core_internal.h:75`), que serve para o toque que gera eventos de rato. Não se confunde com o que se pede aqui.
+
+## Pedido
+
+### 1. A fonte dos eventos de entrada: um interruptor por janela
+- Em `include/platform.h`:
+  - `typedef enum { INPUT_SOURCE_SYSTEM, INPUT_SOURCE_MANUAL } InputSource;`
+  - `PLATFORM_API void window_set_input_source(PlatformWindow *w, InputSource source);`
+  - `PLATFORM_API InputSource window_get_input_source(PlatformWindow *w);`
+- **Só uma fonte funciona de cada vez:**
+  - em `SYSTEM` (a omissão), as chamadas `window_inject_*` não fazem nada e devolvem `false`;
+  - em `MANUAL`, os eventos de **entrada** do sistema deitam-se fora: `EVENT_KEY`, `EVENT_CHAR`, `EVENT_TEXT_EDIT`, `EVENT_MOUSE_MOVE`, `EVENT_MOUSE_BUTTON`, `EVENT_MOUSE_WHEEL`, `EVENT_TOUCH`, `EVENT_WINDOW_DROP` e `EVENT_WINDOW_ENTER`. Não chegam ao estado nem à fila.
+  - Os eventos da **janela** (fechar, redimensionar, mover, foco, minimizar, escala, superfície, gamepad) passam sempre, nas duas fontes.
+- **O filtro fica no core, num só sítio**, e não em cada backend. Os backends continuam a chamar o `core_push_event` como hoje. A injecção entra por um caminho que diz que o evento é manual.
+- **Na troca não fica nada preso:** ao mudar de fonte, os botões e as teclas que a fonte que sai deixou premidos soltam-se, com eventos de largar na fila (como já se faz na perda de foco). A posição do rato fica onde estava, até a fonte nova a mexer.
+- **A perda de foco em `MANUAL`:** o evento de foco passa, mas **não solta** os botões e as teclas injectados, porque quem os carregou foi o programa e não o utilizador. Em `SYSTEM` fica como hoje.
+
+### 2. A API de injecção (pública, em todos os backends, só no core)
+Coordenadas em coordenadas de ecrã da janela, as mesmas do `EVENT_MOUSE_MOVE`. Cada função devolve `false` se a fonte não for `MANUAL` ou se os argumentos não servirem.
+- `window_inject_mouse_move(w, x, y)`
+- `window_inject_mouse_button(w, button, down)`, na posição actual do rato
+- `window_inject_wheel(w, dx, dy)`
+- `window_inject_key(w, key, down, mods)`: o `scancode` é o do backend quando ele o souber, ou então 0. Uma tecla de modificador (Shift, Ctrl, Alt, Super) actualiza o estado dos modificadores, como uma tecla verdadeira.
+- `window_inject_char(w, codepoint)` e `window_inject_text(w, utf8)`, que dá um `EVENT_CHAR` por codepoint. Seguem as regras de «Text and shortcuts» do `platform.h`: uma tecla com Ctrl injectada não gera texto sozinha.
+- `window_inject_drop(w, paths, count)`, com as mesmas regras de vida dos caminhos que o `EVENT_WINDOW_DROP` tem hoje (copiar).
+- **Thread:** a da janela, como o resto da API. Diz isto no comentário.
+- **Acordar:** um evento injectado faz o `platform_wait_events` voltar logo, e o `app_run_events` correr uma frame.
+- **O estado de consulta** (`key_is_down`, `mouse_button_pressed`, a posição do rato...) reflecte os eventos injectados, exactamente como reflecte os verdadeiros: tudo passa pelo `core_push_event`.
+
+### 3. Documentação
+- Um bloco de comentário no `platform.h`, junto aos eventos, que explica as duas fontes, a troca, o foco e a thread, no estilo dos que lá estão.
+- Uma secção curta no `README.md`.
+
+## Provas
+- Um teste novo com o backend falso (`tests/test_input_source.c`, por `add_fake_test`):
+  - em `SYSTEM`, `window_inject_*` devolve `false` e não muda nada;
+  - em `MANUAL`, o `fake_mouse_move`/`fake_key` (o sistema) não muda nada, e o `window_inject_*` muda o estado e a fila, com as transições pressed/released certas;
+  - um evento de janela (resize, foco) passa nas duas fontes;
+  - a troca de fonte com um botão e uma tecla premidos solta-os, com eventos;
+  - a perda de foco em `MANUAL` não solta o botão injectado;
+  - o `window_inject_text("aé€😀")` dá 4 `EVENT_CHAR` com os codepoints certos;
+  - o `window_inject_drop` dá o `EVENT_WINDOW_DROP` com os caminhos;
+  - o `platform_wait_events(5.0)` volta logo depois de uma injecção.
+- A suite inteira verde em `build/` (X11). Se algum teste já falhava no `main` antes da mudança, diz qual e mostra que também falha no `main`. Exemplo conhecido: `test_core_edge_x11:1609`, o arrasto que sai da janela.
+- O `build-wayland/` compila.
+
+## Fora
+- As ferramentas MCP no animator (`ui_move`, `ui_click`, `ui_key`, `ui_type`, `ui_wheel`, `ui_screenshot`): são outra tarefa, no animator, depois desta.
+- Gamepads e toque injectados.
+
+## Falhas encontradas
+(nenhuma ainda)
+
+## Onde ficou
+(por preencher pelo agente depois de cada ponto)
