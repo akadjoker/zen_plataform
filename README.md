@@ -294,6 +294,33 @@ while (poll_event(w, &e)) {
 }
 ```
 
+### Input source: driving a window from the program
+
+```c
+window_set_input_source(w, INPUT_SOURCE_MANUAL);   // the system's keys, text, pointer, touch and drops are dropped
+window_inject_mouse_move(w, 120, 80);              // window coordinates, as in EVENT_MOUSE_MOVE
+window_inject_mouse_button(w, MOUSE_LEFT, true);   // at the pointer, after the move
+window_inject_mouse_button(w, MOUSE_LEFT, false);
+window_inject_key(w, KEY_S, true, KEYMOD_CTRL);    // a shortcut: the key with its modifiers, no text
+window_inject_text(w, "hello");                    // UTF-8, one EVENT_CHAR per codepoint
+window_inject_wheel(w, 0, -1);
+const char *files[] = {"/tmp/a.png", "/tmp/b.png"};
+window_inject_drop(w, files, 2);                   // the paths are copied
+window_set_input_source(w, INPUT_SOURCE_SYSTEM);   // back to the user's own devices
+```
+
+A window has one input source at a time. On `INPUT_SOURCE_SYSTEM` (the default) the `window_inject_*` calls do
+nothing and return `false`; on `INPUT_SOURCE_MANUAL` the system's input events never reach the state or the event
+list, and what the program injects does, by the same path as a real event: `key_pressed`, `mouse_x`, `poll_event`
+and the event hook see no difference. Window events (resize, focus, close, ...) come through in both sources. It
+works the same on every backend, for a script, a test or a tool that clicks for the user.
+
+The calls queue the event and `window_begin_frame` delivers them in order, so the edges of a frame are those of the
+events injected since the last one; `platform_wait_events` returns at once while events are queued. Changing the
+source releases the keys, buttons and fingers the old source held, with their events. A MANUAL window keeps its
+injected keys and buttons when it loses the focus, because the program pressed them and not the user. All of it is for
+the thread that drives the window. `tests/test_input_source.c` has every case.
+
 ### Draw primitives (RENDER_PIXELS mode)
 
 ```c
