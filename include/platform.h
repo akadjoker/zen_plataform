@@ -263,6 +263,16 @@ extern "C"
         } data;
     } Event;
 
+    /* Where a window's input comes from: the system (the user's keyboard and mouse) or the program. */
+    typedef enum
+    {
+        INPUT_SOURCE_SYSTEM,
+        INPUT_SOURCE_MANUAL
+    } InputSource;
+
+    PLATFORM_API void window_set_input_source(PlatformWindow *w, InputSource source);
+    PLATFORM_API InputSource window_get_input_source(PlatformWindow *w);
+
     /* ========================================================================== */
     /*  Lifecycle                                                                 */
     /* ========================================================================== */

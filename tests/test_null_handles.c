@@ -106,6 +106,18 @@ static bool c_window_set_event_hook(void)
     return (window_set_event_hook(NULL, NULL, NULL), true);
 }
 
+static bool c_window_set_input_source(void)
+{
+    CASE_VARS;
+    return (window_set_input_source(NULL, INPUT_SOURCE_MANUAL), true);
+}
+
+static bool c_window_get_input_source(void)
+{
+    CASE_VARS;
+    return window_get_input_source(NULL) == INPUT_SOURCE_SYSTEM;
+}
+
 static bool c_window_set_live_callback(void)
 {
     CASE_VARS;
@@ -620,6 +632,8 @@ static const Case cases[] = {
     {"app_run_events", c_app_run_events},
     {"poll_event", c_poll_event},
     {"window_set_event_hook", c_window_set_event_hook},
+    {"window_set_input_source", c_window_set_input_source},
+    {"window_get_input_source", c_window_get_input_source},
     {"window_set_live_callback", c_window_set_live_callback},
     {"window_set_user_ptr", c_window_set_user_ptr},
     {"window_get_user_ptr", c_window_get_user_ptr},

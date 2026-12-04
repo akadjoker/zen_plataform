@@ -78,6 +78,7 @@ typedef struct
 
     bool close_request; /* set by EVENT_WINDOW_CLOSE, drained into should_close */
     int exit_key;
+    InputSource source; /* where the input events come from: the system's, or the program's (window_inject_*) */
 } InputState;
 
 typedef struct Core
@@ -97,6 +98,11 @@ struct PlatformWindow
     WindowConfig cfg;
     PlatformWindow *next; /* the list of live windows (core.c) */
     bool dead;            /* window_destroy was called from application code: freed when that returns */
+    /* What window_inject_* (and a change of source) queued, for the next window_begin_frame. A drop in it owns the block
+       that its paths point into; once delivered the block is drop_held, which lives until the next one comes. */
+    Event *inject_q;
+    int inject_n, inject_cap;
+    void *drop_held;
 };
 
 /* Whether platform_init has succeeded and platform_shutdown has not run since. */
@@ -110,7 +116,10 @@ void core_scope_leave(void);
 int core_window_count(void);
 
 /* Backend -> core. core_push_event fills the state arrays and the per-frame
-   event list in one call; core_push_char only touches the text queue. */
+   event list in one call; core_push_char only touches the text queue. With the
+   window's input source on MANUAL the system's input events (and a touch from
+   core_push_touch) are dropped here, the one place that does it: what the program
+   injects enters core.c by another way, past this filter. */
 void core_push_event(Core *core, const Event *ev);
 void core_push_char(Core *core, uint32_t codepoint);
 

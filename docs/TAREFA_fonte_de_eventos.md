@@ -62,4 +62,6 @@ Coordenadas em coordenadas de ecrã da janela, as mesmas do `EVENT_MOUSE_MOVE`. 
 (nenhuma ainda)
 
 ## Onde ficou
-(por preencher pelo agente depois de cada ponto)
+Ponto de partida (antes de mexer, `main` em 11775b0): `ctest -j4` em `build/` com o DISPLAY real (:0) falha 8 de 48 (test_io, test_clipboard_x11, test_x11_window, test_x11_lifecycle, test_core_edge_x11, test_input_x11, test_mouse_x11, test_wait_x11); com `tools/xvfb_run.sh ctest --test-dir build -j1` (Xvfb privado) falha so o test_io (3 verificacoes do modo do ficheiro, 0644/0600/0640), 47 de 48. O build-wayland compila.
+
+1. A fonte dos eventos (feito): `InputSource`, `window_set_input_source` e `window_get_input_source` em `platform.h`. O filtro e o `dropped()` do `src/core.c`, usado pelo `core_push_event` e pelo `core_push_touch` (as duas entradas dos backends). O corpo antigo do `core_push_event` passou a `push_event`, sem filtro, que usam os eventos derivados (largar por perda de foco, toque do rato) e a injecao. O `window_begin_frame` guarda o instantaneo das arestas e esvazia a lista da frame, por isso o que a troca solta (teclas, botoes, dedos, composicao) e, mais tarde, o que se injecta, fica numa fila por janela que ele entrega antes dos eventos do sistema; o `platform_wait_events` volta logo enquanto ha fila. Na troca deita-se fora o que estava injectado e por entregar. A perda de foco em MANUAL nao solta nada. Linhas no `test_null_handles` para as duas funcoes. Provado so com um teste provisorio fora do repositorio; o `test_input_source.c` e o ponto 4.
