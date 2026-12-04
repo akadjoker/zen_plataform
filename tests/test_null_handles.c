@@ -106,6 +106,61 @@ static bool c_window_set_event_hook(void)
     return (window_set_event_hook(NULL, NULL, NULL), true);
 }
 
+static bool c_window_set_input_source(void)
+{
+    CASE_VARS;
+    return (window_set_input_source(NULL, INPUT_SOURCE_MANUAL), true);
+}
+
+static bool c_window_get_input_source(void)
+{
+    CASE_VARS;
+    return window_get_input_source(NULL) == INPUT_SOURCE_SYSTEM;
+}
+
+static bool c_window_inject_mouse_move(void)
+{
+    CASE_VARS;
+    return !window_inject_mouse_move(NULL, 1, 2);
+}
+
+static bool c_window_inject_mouse_button(void)
+{
+    CASE_VARS;
+    return !window_inject_mouse_button(NULL, MOUSE_LEFT, true);
+}
+
+static bool c_window_inject_wheel(void)
+{
+    CASE_VARS;
+    return !window_inject_wheel(NULL, 0.0f, 1.0f);
+}
+
+static bool c_window_inject_key(void)
+{
+    CASE_VARS;
+    return !window_inject_key(NULL, KEY_A, true, 0);
+}
+
+static bool c_window_inject_char(void)
+{
+    CASE_VARS;
+    return !window_inject_char(NULL, 'a');
+}
+
+static bool c_window_inject_text(void)
+{
+    CASE_VARS;
+    return !window_inject_text(NULL, "a");
+}
+
+static bool c_window_inject_drop(void)
+{
+    CASE_VARS;
+    const char *const paths[] = {"/tmp/a"};
+    return !window_inject_drop(NULL, paths, 1);
+}
+
 static bool c_window_set_live_callback(void)
 {
     CASE_VARS;
@@ -620,6 +675,15 @@ static const Case cases[] = {
     {"app_run_events", c_app_run_events},
     {"poll_event", c_poll_event},
     {"window_set_event_hook", c_window_set_event_hook},
+    {"window_set_input_source", c_window_set_input_source},
+    {"window_get_input_source", c_window_get_input_source},
+    {"window_inject_mouse_move", c_window_inject_mouse_move},
+    {"window_inject_mouse_button", c_window_inject_mouse_button},
+    {"window_inject_wheel", c_window_inject_wheel},
+    {"window_inject_key", c_window_inject_key},
+    {"window_inject_char", c_window_inject_char},
+    {"window_inject_text", c_window_inject_text},
+    {"window_inject_drop", c_window_inject_drop},
     {"window_set_live_callback", c_window_set_live_callback},
     {"window_set_user_ptr", c_window_set_user_ptr},
     {"window_get_user_ptr", c_window_get_user_ptr},

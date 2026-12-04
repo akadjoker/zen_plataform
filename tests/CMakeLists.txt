@@ -23,6 +23,7 @@ add_fake_test(test_gestures)
 add_fake_test(test_log)
 add_fake_test(test_events)
 add_fake_test(test_core_edge)
+add_fake_test(test_input_source)
 # the web backend's key rules (src/web_key_rules.h has nothing of Emscripten in it), run on the host
 add_executable(test_web_keys test_web_keys.c)
 target_include_directories(test_web_keys PRIVATE ${CMAKE_SOURCE_DIR}/src)

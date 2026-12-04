@@ -263,6 +263,60 @@ extern "C"
         } data;
     } Event;
 
+    /* ---- Where the input comes from, and driving a window from the program ----
+       A window takes its input (keys, text, pointer, wheel, touch, files dropped on it) from one source at a time:
+         - INPUT_SOURCE_SYSTEM, the default: what the system reports, the user's own keyboard and mouse. The
+           window_inject_* calls do nothing and return false.
+         - INPUT_SOURCE_MANUAL: what the program injects with the window_inject_* calls. The system's input events are
+           dropped in the core, before they reach the polled state or the event list: EVENT_KEY, EVENT_CHAR,
+           EVENT_TEXT_EDIT, EVENT_MOUSE_MOVE, EVENT_MOUSE_BUTTON, EVENT_MOUSE_WHEEL, EVENT_TOUCH, EVENT_WINDOW_DROP and
+           EVENT_WINDOW_ENTER. The events of the window itself (close, resize, move, focus, minimize, maximize, restore,
+           scale, surface, gamepads) arrive in both sources.
+       It is for a program that drives its own window (a script, a test, a tool that clicks and types for the user) the
+       same way on every backend. An injected event goes the way a real one does, so key_down, key_pressed, mouse_x,
+       mouse_button_released, poll_event, an event hook and whatever is built on them cannot tell it apart.
+
+       The window_inject_* calls queue the event; window_begin_frame delivers the queue in order, before the system's
+       events of that frame, so the edges of a frame (key_pressed, mouse_button_released) are those of the events injected
+       since the last one. platform_wait_events returns at once while a window has events queued, and app_run_events runs
+       a frame for them. Like the rest of the window API they are for the thread that drives the window.
+
+       Changing the source lets go of what the source that leaves held: every key and mouse button down is released, a
+       finger cancelled (EVENT_TOUCH) and a composition ended, with the events that say so, delivered by the next
+       window_begin_frame, and what was injected and not delivered yet is dropped. The pointer stays where it was until
+       the new source moves it. Losing the focus lets go of the held keys and buttons in SYSTEM, as always; in MANUAL it
+       does not, because the program pressed them and not the user (EVENT_WINDOW_FOCUS still arrives).
+
+       A call returns false, and queues nothing, when the source is not MANUAL, when an argument cannot be used (a button
+       or key out of range, a codepoint that is not a Unicode scalar value, malformed UTF-8, a wheel step that is not
+       finite, no paths) and when the queue is full (4096 events: run a frame, then go on). Coordinates are the window's
+       screen coordinates, as in EVENT_MOUSE_MOVE, and carry no relative step.
+         - window_inject_mouse_button acts where the pointer is when the event is delivered, after the moves queued
+           before it.
+         - window_inject_key: key is a KEY_* code, mods the KEYMOD_* held, written into the event as given; the scancode
+           is 0. A modifier key changes key_mods as a real one does. A key makes no text, whatever its mods: type with
+           window_inject_char and window_inject_text (see "Text and shortcuts" below).
+         - window_inject_char: one EVENT_CHAR. Also false while window_text_input_stop is in effect, as no text is made then.
+         - window_inject_text: UTF-8, one EVENT_CHAR per codepoint, all or none.
+         - window_inject_drop: EVENT_WINDOW_DROP with count paths. The strings are copied, and live as those of a real drop
+           do: until the next drop delivered on the window or its destruction (two in one frame: the first one's end with
+           the second, so send the files of one drop in one call). */
+    typedef enum
+    {
+        INPUT_SOURCE_SYSTEM,
+        INPUT_SOURCE_MANUAL
+    } InputSource;
+
+    PLATFORM_API void window_set_input_source(PlatformWindow *w, InputSource source);
+    PLATFORM_API InputSource window_get_input_source(PlatformWindow *w);
+    PLATFORM_API bool window_inject_mouse_move(PlatformWindow *w, int x, int y);
+    PLATFORM_API bool window_inject_mouse_button(PlatformWindow *w, int button, bool down);
+    PLATFORM_API bool window_inject_wheel(PlatformWindow *w, float dx, float dy);
+    PLATFORM_API bool window_inject_key(PlatformWindow *w, int key, bool down, int mods);
+    PLATFORM_API bool window_inject_char(PlatformWindow *w, uint32_t codepoint);
+    PLATFORM_API bool window_inject_text(PlatformWindow *w, const char *utf8);
+    PLATFORM_API bool window_inject_drop(PlatformWindow *w, const char *const *paths, int count);
+
     /* ========================================================================== */
     /*  Lifecycle                                                                 */
     /* ========================================================================== */

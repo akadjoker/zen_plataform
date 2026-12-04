@@ -44,6 +44,7 @@ static int g_depth;
 static bool g_shutdown_wanted; /* platform_shutdown was called from application code, it runs when that returns */
 static bool g_reap_due;        /* a window is marked dead or a shutdown waits: scope_leave has work to do */
 static void platform_shutdown_now(void);
+static void inject_clear(PlatformWindow *w);
 
 static void window_free(PlatformWindow *w)
 {
@@ -54,6 +55,9 @@ static void window_free(PlatformWindow *w)
             break;
         }
     backend_destroy(w->b);
+    inject_clear(w);
+    free(w->inject_q);
+    free(w->drop_held);
     free(w);
 }
 
@@ -215,6 +219,34 @@ static void gesture_feed_touch(Core *core, TouchPhase phase, int id, float x, fl
 /*  Backend -> core                                                           */
 /* ========================================================================== */
 
+static void push_event(Core *core, const Event *ev);
+
+/* The input the user makes: what a window on INPUT_SOURCE_MANUAL has from the program and not from the system. */
+static bool system_input(EventType type)
+{
+    switch (type)
+    {
+    case EVENT_KEY:
+    case EVENT_CHAR:
+    case EVENT_TEXT_EDIT:
+    case EVENT_MOUSE_MOVE:
+    case EVENT_MOUSE_BUTTON:
+    case EVENT_MOUSE_WHEEL:
+    case EVENT_TOUCH:
+    case EVENT_WINDOW_DROP:
+    case EVENT_WINDOW_ENTER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Whether an event that the system delivered is thrown away: the one place that says it. */
+static bool dropped(const Core *core, EventType type)
+{
+    return core->in.source == INPUT_SOURCE_MANUAL && system_input(type);
+}
+
 void core_push_char(Core *core, uint32_t codepoint)
 {
     if (core->in.text_input_off)
@@ -238,7 +270,7 @@ static void mouse_touch_emit(Core *core, TouchPhase phase)
     t.data.touch.y = (float)s->mouse_y;
     t.data.touch.pressure = phase == TOUCH_UP ? 0.0f : 1.0f;
     t.data.touch.phase = phase;
-    core_push_event(core, &t);
+    push_event(core, &t);
 }
 
 /* Events that only say "it is now here": the newest says all the older ones did. */
@@ -332,7 +364,7 @@ static void frame_event_add(InputState *s, const Event *ev)
     s->fe_movers += latest_wins(add.type) - 1; /* the victim went out, the new one came in */
 }
 
-void core_push_event(Core *core, const Event *ev)
+static void push_event(Core *core, const Event *ev)
 {
     InputState *s = &core->in;
 
@@ -347,8 +379,10 @@ void core_push_event(Core *core, const Event *ev)
         return;
 
     /* Losing the focus lets go of every button: the stream says so too, before the loss, so whoever follows the events
-       (not only the polled state) does not keep a button down. */
-    if (ev->type == EVENT_WINDOW_FOCUS && !ev->data.focus.gained)
+       (not only the polled state) does not keep a button down. Not when the program holds them: the user's
+       focus is not what lifts them. */
+    bool let_go = ev->type == EVENT_WINDOW_FOCUS && !ev->data.focus.gained && s->source == INPUT_SOURCE_SYSTEM;
+    if (let_go)
     {
         for (int b = 0; b < MOUSE_BUTTON_MAX; b++)
         {
@@ -359,7 +393,7 @@ void core_push_event(Core *core, const Event *ev)
             up.data.mouse.down = false;
             up.data.mouse.x = s->mouse_x;
             up.data.mouse.y = s->mouse_y;
-            core_push_event(core, &up);
+            push_event(core, &up);
         }
     }
 
@@ -447,7 +481,7 @@ void core_push_event(Core *core, const Event *ev)
         }
         break;
     case EVENT_WINDOW_FOCUS:
-        if (!ev->data.focus.gained)
+        if (let_go)
         {
             memset(s->key_down, 0, sizeof s->key_down);
             memset(s->mouse_down, 0, sizeof s->mouse_down);
@@ -460,6 +494,12 @@ void core_push_event(Core *core, const Event *ev)
     default:
         break;
     }
+}
+
+void core_push_event(Core *core, const Event *ev)
+{
+    if (!dropped(core, ev->type))
+        push_event(core, ev);
 }
 
 
@@ -476,6 +516,8 @@ static int touch_pixel(float v)
 void core_push_touch(Core *core, TouchPhase phase, int id, float x, float y, float pressure)
 {
     InputState *s = &core->in;
+    if (dropped(core, EVENT_TOUCH))
+        return; /* before it counts a finger down that nothing will lift */
     Event t = {.type = EVENT_TOUCH};
     t.data.touch.id = id;
     t.data.touch.x = x;
@@ -526,6 +568,289 @@ void core_push_touch(Core *core, TouchPhase phase, int id, float x, float y, flo
         core_push_event(core, &b);
     }
     s->synth = false;
+}
+
+/* ========================================================================== */
+/*  Input source                                                              */
+/* ========================================================================== */
+
+/* What the program feeds a window (window_inject_*) and what a change of source releases wait in a queue of the window
+   for its next window_begin_frame, and are not pushed at once: that call takes the snapshot the edges (key_pressed,
+   mouse_button_released) come from and empties the frame's event list, so an event pushed between two frames would have no
+   edge and would not be in the list of either. */
+#define INJECT_MAX 4096
+
+static void inject_clear(PlatformWindow *w)
+{
+    for (int i = 0; i < w->inject_n; i++)
+        if (w->inject_q[i].type == EVENT_WINDOW_DROP)
+            free((void *)w->inject_q[i].data.drop.paths);
+    w->inject_n = 0;
+}
+
+/* Room for n more events, up to INJECT_MAX. */
+static bool inject_room(PlatformWindow *w, int n)
+{
+    if (n > INJECT_MAX - w->inject_n)
+        return false;
+    if (w->inject_n + n <= w->inject_cap)
+        return true;
+    int cap = w->inject_cap ? w->inject_cap : 64;
+    while (cap < w->inject_n + n)
+        cap *= 2;
+    Event *q = realloc(w->inject_q, (size_t)cap * sizeof *q);
+    if (!q)
+        return false;
+    w->inject_q = q;
+    w->inject_cap = cap;
+    return true;
+}
+
+static bool inject_add(PlatformWindow *w, const Event *ev)
+{
+    if (!inject_room(w, 1))
+        return false;
+    w->inject_q[w->inject_n++] = *ev;
+    return true;
+}
+
+static int held_mods(const bool *key)
+{
+    int mods = 0;
+    if (key[KEY_LEFT_SHIFT] || key[KEY_RIGHT_SHIFT])
+        mods |= KEYMOD_SHIFT;
+    if (key[KEY_LEFT_CONTROL] || key[KEY_RIGHT_CONTROL])
+        mods |= KEYMOD_CTRL;
+    if (key[KEY_LEFT_ALT] || key[KEY_RIGHT_ALT])
+        mods |= KEYMOD_ALT;
+    if (key[KEY_LEFT_SUPER] || key[KEY_RIGHT_SUPER])
+        mods |= KEYMOD_SUPER;
+    return mods;
+}
+
+/* Queues the release of what the source that leaves holds, so nothing stays down that its owner can no longer lift. */
+static void release_held(PlatformWindow *w)
+{
+    InputState *s = &w->core.in;
+    bool held[KEY_MAX];
+    memcpy(held, s->key_down, sizeof held);
+    for (int k = 1; k < KEY_MAX; k++)
+    {
+        if (!held[k])
+            continue;
+        held[k] = false;
+        Event e = {.type = EVENT_KEY};
+        e.data.key.key = k;
+        e.data.key.mods = held_mods(held); /* the modifiers still down, as the system says them */
+        inject_add(w, &e);
+    }
+    for (int b = 0; b < MOUSE_BUTTON_MAX; b++)
+        if (s->mouse_down[b] && !s->mouse_release_pending[b]) /* a pending one has its release in the list already */
+        {
+            Event e = {.type = EVENT_MOUSE_BUTTON};
+            e.data.mouse.button = b;
+            inject_add(w, &e);
+        }
+    /* A finger the system had down (the mouse's own is lifted by the release of the left button). While one counts as
+       down the pointer events of the program are taken for its echo and dropped. */
+    for (int i = 0; i < s->touch_count; i++)
+        if (s->touch[i].id != TOUCH_ID_MOUSE)
+        {
+            Event e = {.type = EVENT_TOUCH};
+            e.data.touch.id = s->touch[i].id;
+            e.data.touch.x = s->touch[i].x;
+            e.data.touch.y = s->touch[i].y;
+            e.data.touch.phase = TOUCH_CANCEL;
+            inject_add(w, &e);
+        }
+    s->real_touch = 0;
+    s->primary_active = false;
+    if (s->composition[0])
+    {
+        Event e = {.type = EVENT_TEXT_EDIT}; /* an empty text ends it */
+        inject_add(w, &e);
+    }
+}
+
+/* Delivers the queue in order, ahead of what the system says in this frame. The queue is taken whole first: a hook that
+   injects or changes the source meanwhile works on a new one, which waits for the next frame. */
+static void inject_drain(PlatformWindow *w)
+{
+    if (!w->inject_n)
+        return;
+    InputState *s = &w->core.in;
+    Event *q = w->inject_q;
+    int n = w->inject_n;
+    w->inject_q = NULL;
+    w->inject_n = w->inject_cap = 0;
+    for (int i = 0; i < n; i++)
+    {
+        Event e = q[i];
+        if (e.type == EVENT_MOUSE_BUTTON)
+        {
+            e.data.mouse.x = s->mouse_x; /* where the pointer is by now, after the moves queued before this */
+            e.data.mouse.y = s->mouse_y;
+        }
+        else if (e.type == EVENT_CHAR && s->text_input_off)
+            continue;
+        else if (e.type == EVENT_WINDOW_DROP)
+        {
+            free(w->drop_held);
+            w->drop_held = (void *)e.data.drop.paths;
+        }
+        push_event(&w->core, &e);
+    }
+    free(q);
+}
+
+void window_set_input_source(PlatformWindow *w, InputSource source)
+{
+    if (!w || (source != INPUT_SOURCE_SYSTEM && source != INPUT_SOURCE_MANUAL) || source == w->core.in.source)
+        return;
+    inject_clear(w); /* it was made for the source that leaves */
+    release_held(w);
+    w->core.in.source = source;
+}
+
+InputSource window_get_input_source(PlatformWindow *w)
+{
+    return w ? w->core.in.source : INPUT_SOURCE_SYSTEM;
+}
+
+/* ---- window_inject_*: the program's input, for a window on INPUT_SOURCE_MANUAL ---- */
+
+static bool inject(PlatformWindow *w, const Event *ev)
+{
+    return w && w->core.in.source == INPUT_SOURCE_MANUAL && inject_add(w, ev);
+}
+
+static bool is_scalar(uint32_t cp)
+{
+    return cp && cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF);
+}
+
+/* The next codepoint of a UTF-8 string, which s then points past; false for what is not well formed (a stray or cut byte, an
+   overlong form, a surrogate, past U+10FFFF). */
+static bool utf8_next(const unsigned char **s, uint32_t *cp)
+{
+    static const uint32_t least[] = {0, 0x80, 0x800, 0x10000};
+    const unsigned char *p = *s;
+    if (p[0] >= 0xF5 || (p[0] >= 0x80 && p[0] < 0xC2)) /* a continuation byte, an overlong lead, past U+10FFFF */
+        return false;
+    int n = (p[0] >= 0xC0) + (p[0] >= 0xE0) + (p[0] >= 0xF0);
+    uint32_t c = n ? p[0] & (0x3F >> n) : p[0];
+    for (int i = 1; i <= n; i++)
+    {
+        if ((p[i] & 0xC0) != 0x80) /* the NUL that ends the string too soon is one of these */
+            return false;
+        c = c << 6 | (p[i] & 0x3F);
+    }
+    if (c < least[n] || !is_scalar(c))
+        return false;
+    *s = p + n + 1;
+    *cp = c;
+    return true;
+}
+
+bool window_inject_mouse_move(PlatformWindow *w, int x, int y)
+{
+    Event e = {.type = EVENT_MOUSE_MOVE};
+    e.data.mouse.x = x;
+    e.data.mouse.y = y;
+    return inject(w, &e);
+}
+
+bool window_inject_mouse_button(PlatformWindow *w, int button, bool down)
+{
+    if (button < 0 || button >= MOUSE_BUTTON_MAX)
+        return false;
+    Event e = {.type = EVENT_MOUSE_BUTTON}; /* the position is the pointer's when it is delivered, see inject_drain */
+    e.data.mouse.button = button;
+    e.data.mouse.down = down;
+    return inject(w, &e);
+}
+
+bool window_inject_wheel(PlatformWindow *w, float dx, float dy)
+{
+    if (dx - dx != 0 || dy - dy != 0) /* NaN and infinity do not subtract to zero */
+        return false;
+    Event e = {.type = EVENT_MOUSE_WHEEL};
+    e.data.wheel.x = dx;
+    e.data.wheel.y = dy;
+    return inject(w, &e);
+}
+
+bool window_inject_key(PlatformWindow *w, int key, bool down, int mods)
+{
+    if (key <= 0 || key >= KEY_MAX)
+        return false;
+    Event e = {.type = EVENT_KEY}; /* no scancode: the backends have no way to say a KEY_*'s */
+    e.data.key.key = key;
+    e.data.key.down = down;
+    e.data.key.mods = mods;
+    return inject(w, &e);
+}
+
+bool window_inject_char(PlatformWindow *w, uint32_t codepoint)
+{
+    if (!is_scalar(codepoint) || !w || w->core.in.text_input_off)
+        return false;
+    Event e = {.type = EVENT_CHAR};
+    e.data.codepoint = codepoint;
+    return inject(w, &e);
+}
+
+bool window_inject_text(PlatformWindow *w, const char *utf8)
+{
+    if (!w || !utf8 || w->core.in.source != INPUT_SOURCE_MANUAL || w->core.in.text_input_off)
+        return false;
+    int n = 0;
+    uint32_t cp;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; n++)
+        if (!utf8_next(&p, &cp))
+            return false;
+    if (!inject_room(w, n)) /* all of it or none */
+        return false;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p;)
+    {
+        utf8_next(&p, &cp);
+        Event e = {.type = EVENT_CHAR};
+        e.data.codepoint = cp;
+        inject_add(w, &e);
+    }
+    return true;
+}
+
+bool window_inject_drop(PlatformWindow *w, const char *const *paths, int count)
+{
+    if (!w || w->core.in.source != INPUT_SOURCE_MANUAL || !paths || count <= 0 || count > INJECT_MAX)
+        return false;
+    size_t bytes = (size_t)count * sizeof(char *);
+    for (int i = 0; i < count; i++)
+    {
+        if (!paths[i])
+            return false;
+        bytes += strlen(paths[i]) + 1;
+    }
+    /* One block, the array and then the strings, so that one free lets it go; the window keeps it until the next drop. */
+    const char **block = malloc(bytes);
+    if (!block)
+        return false;
+    char *at = (char *)(block + count);
+    for (int i = 0; i < count; i++)
+    {
+        size_t len = strlen(paths[i]) + 1;
+        memcpy(at, paths[i], len);
+        block[i] = at;
+        at += len;
+    }
+    Event e = {.type = EVENT_WINDOW_DROP};
+    e.data.drop.count = count;
+    e.data.drop.paths = block;
+    if (inject_add(w, &e))
+        return true;
+    free(block);
+    return false;
 }
 
 /* ========================================================================== */
@@ -793,6 +1118,7 @@ void window_begin_frame(PlatformWindow *w)
        a gesture born in this frame's events is still visible after this call. */
     gesture_update(&s->gesture, time_seconds());
     g_depth++;
+    inject_drain(w);
     backend_pump_events(w->b, &w->core);
 
     if (s->close_request)
@@ -1019,6 +1345,8 @@ static bool frame_due(void)
         if (w->dead)
             continue;
         const InputState *s = &w->core.in;
+        if (w->inject_n)
+            return true; /* the program's own events wait for a frame */
         for (int b = 0; b < MOUSE_BUTTON_MAX; b++)
             if (s->mouse_release_pending[b])
                 return true;
@@ -1547,17 +1875,7 @@ int key_mods(PlatformWindow *w)
 {
     if (!w)
         return 0;
-    const bool *k = w->core.in.key_down;
-    int mods = 0;
-    if (k[KEY_LEFT_SHIFT] || k[KEY_RIGHT_SHIFT])
-        mods |= KEYMOD_SHIFT;
-    if (k[KEY_LEFT_CONTROL] || k[KEY_RIGHT_CONTROL])
-        mods |= KEYMOD_CTRL;
-    if (k[KEY_LEFT_ALT] || k[KEY_RIGHT_ALT])
-        mods |= KEYMOD_ALT;
-    if (k[KEY_LEFT_SUPER] || k[KEY_RIGHT_SUPER])
-        mods |= KEYMOD_SUPER;
-    return mods | backend_lock_state();
+    return held_mods(w->core.in.key_down) | backend_lock_state();
 }
 
 bool key_down(PlatformWindow *w, int key)
