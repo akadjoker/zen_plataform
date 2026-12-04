@@ -1901,6 +1901,17 @@ static void release_pointer(BackendWindow *b)
    keycode 0) stays in im_taken; one older than this, in server milliseconds, is dropped so the scan can be skipped. */
 #define IM_TAKEN_STALE_MS 10000u
 
+/* im_copy without its bookkeeping: whether the event is the method's copy of a key already reported. */
+static bool im_is_copy(const BackendWindow *b, const XEvent *ev)
+{
+    if (b->im_taken_live)
+        for (int i = 0; i < (int)(sizeof b->im_taken / sizeof b->im_taken[0]); i++)
+            if (b->im_taken[i].type == ev->type && b->im_taken[i].keycode == ev->xkey.keycode &&
+                b->im_taken[i].serial == ev->xany.serial && b->im_taken[i].time == ev->xkey.time)
+                return true;
+    return ev->xkey.keycode < 256 && (long)(ev->xany.serial - b->kc_serial[ev->xkey.keycode]) < 0;
+}
+
 static bool im_copy(BackendWindow *b, const XEvent *ev)
 {
     if (b->im_taken_live)
@@ -2563,16 +2574,46 @@ static int64_t wait_service_ns(void)
    traffic at the head of the queue (the XIM ClientMessages ibus sends after a key, say) is handed to it here and dropped:
    the pump would only give it to XFilterEvent too and have nothing for the program, and the wait would end in an empty
    frame each time (test_wait_x11 under ibus). Only the head, so the order of what stays does not change; keys always
-   stay, the pump has to see which ones the method takes. */
+   stay, the pump has to see which ones the method takes.
+   The head comes off the queue BEFORE it is filtered, never after: handling a message of the method (a forwarded key, a
+   commit) puts the key it carries back at the head of the queue (XPutBackEvent), and an XNextEvent after the filter took
+   that key in the message's place: the key was lost and the message was handled a second time (J15: under ibus a program
+   that sleeps here between frames typed almost nothing, test_input_x11 'text while waiting'). What the filter does not
+   take goes back where it was.
+   The key the method hands back is work, with one exception: its copy of a release already reported. The pump only
+   knows it for a copy and drops it (process_event, KeyRelease), so it is dropped the same way here rather than end the
+   wait in an empty frame (test_wait_x11 'a key held' under ibus, after the release). A copy of a press is work: it
+   carries the text. */
 static bool queue_has_work(void)
 {
     while (XPending(g.dpy) > 0)
     {
         XEvent ev;
         XPeekEvent(g.dpy, &ev);
-        if (ev.type == KeyPress || ev.type == KeyRelease || ev.type == GenericEvent || !XFilterEvent(&ev, None))
+        if (ev.type == KeyRelease)
+        {
+            XPointer found = NULL;
+            BackendWindow *b = XFindContext(g.dpy, ev.xkey.window, g.ctx, &found) == 0 ? (BackendWindow *)found : NULL;
+            if (!b || !im_is_copy(b, &ev))
+                return true;
+            XNextEvent(g.dpy, &ev);
+            XEvent orig = ev;
+            if (XFilterEvent(&ev, None))
+            {
+                key_taken_by_im(b, &orig); /* what the pump does with it */
+                return true;
+            }
+            process_event(b, &ev);
+            continue;
+        }
+        if (ev.type == KeyPress || ev.type == GenericEvent)
             return true;
         XNextEvent(g.dpy, &ev);
+        if (!XFilterEvent(&ev, None))
+        {
+            XPutBackEvent(g.dpy, &ev);
+            return true;
+        }
     }
     return false;
 }

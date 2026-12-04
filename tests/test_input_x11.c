@@ -482,6 +482,62 @@ static void test_text_once(PlatformWindow *w)
     CHECK(releases == 5);
 }
 
+/* Typing into a program that sleeps in platform_wait_events between frames (an editor that draws only when something
+   changed). The input method answers a key with a message that comes while the program sleeps; the wait hands that
+   message to the method and the key it puts back must stay in the queue for the pump. J15: the wait took the key off the
+   queue in the message's place, so under ibus half the keys typed nothing and messages were handled twice. */
+static void test_text_while_waiting(PlatformWindow *w)
+{
+    static const KeySym word[] = {XK_d, XK_f, XK_g, XK_h, XK_j, XK_k, XK_a, XK_s, XK_d, XK_f,
+                                  XK_q, XK_w, XK_e, XK_r, XK_t, XK_y, XK_u, XK_i, XK_o, XK_p};
+    static const char want[] = "dfghjkasdfqwertyuiop";
+    if (!XSupportsLocale())
+    {
+        printf("SKIP text while waiting: Xlib does not support the locale\n");
+        return;
+    }
+    window_text_input_start(w);
+    drain(w);
+    char text[64] = "";
+    int len = 0, presses = 0, releases = 0;
+    Event ev;
+    for (size_t k = 0; k < sizeof word / sizeof word[0]; k++)
+    {
+        KeyCode code = XKeysymToKeycode(g_dpy, word[k]);
+        XTestFakeKeyEvent(g_dpy, code, True, 0);
+        XSync(g_dpy, False);
+        for (int i = 0; i < 2; i++)
+        {
+            double t0 = time_seconds();
+            while (time_seconds() - t0 < 0.06)
+            {
+                platform_wait_events(0.06);
+                window_begin_frame(w);
+                while (poll_event(w, &ev))
+                {
+                    if (ev.type == EVENT_CHAR && len < 63)
+                        text[len++] = (char)ev.data.codepoint;
+                    if (ev.type == EVENT_KEY && ev.data.key.down && !ev.data.key.repeat)
+                        presses++;
+                    else if (ev.type == EVENT_KEY && !ev.data.key.down)
+                        releases++;
+                }
+            }
+            if (i == 0)
+            {
+                XTestFakeKeyEvent(g_dpy, code, False, 0);
+                XSync(g_dpy, False);
+            }
+        }
+    }
+    text[len] = '\0';
+    if (strcmp(text, want) != 0)
+        printf("  typed \"%s\" one key at a time, sleeping in platform_wait_events, got \"%s\"\n", want, text);
+    CHECK(strcmp(text, want) == 0);
+    CHECK(presses == (int)(sizeof word / sizeof word[0]));
+    CHECK(releases == (int)(sizeof word / sizeof word[0]));
+}
+
 static void test_grab_keeps_keys(PlatformWindow *w)
 {
     KeyCode up = XKeysymToKeycode(g_dpy, XK_Up);
@@ -1625,6 +1681,7 @@ int main(void)
             test_requests_per_frame(w);
             test_same_frame(w);
             test_text_once(w);
+            test_text_while_waiting(w);
             test_dead_key(w);
             test_portuguese_text(w);
             test_chord_text(w);
