@@ -303,6 +303,7 @@ window_inject_mouse_button(w, MOUSE_LEFT, true);   // at the pointer, after the 
 window_inject_mouse_button(w, MOUSE_LEFT, false);
 window_inject_key(w, KEY_S, true, KEYMOD_CTRL);    // a shortcut: the key with its modifiers, no text
 window_inject_text(w, "hello");                    // UTF-8, one EVENT_CHAR per codepoint
+window_inject_text_edit(w, "ni", 2);               // an input method composing: the text and the caret in bytes
 window_inject_wheel(w, 0, -1);
 const char *files[] = {"/tmp/a.png", "/tmp/b.png"};
 window_inject_drop(w, files, 2);                   // the paths are copied

@@ -316,6 +316,9 @@ extern "C"
            window_inject_char and window_inject_text (see "Text and shortcuts" below).
          - window_inject_char: one EVENT_CHAR. Also false while window_text_input_stop is in effect, as no text is made then.
          - window_inject_text: UTF-8, one EVENT_CHAR per codepoint, all or none.
+         - window_inject_text_edit: one EVENT_TEXT_EDIT with the composition and cursor given (bytes into it), all or none;
+           an empty text ends the composition. A real input method commits by ending it and then typing what it commits:
+           window_inject_text_edit(w, "", 0) followed by window_inject_text(w, "..."), no separate call.
          - window_inject_drop: EVENT_WINDOW_DROP with count paths. The strings are copied, and live as those of a real drop
            do: until the next drop delivered on the window or its destruction (two in one frame: the first one's end with
            the second, so send the files of one drop in one call). */
@@ -333,6 +336,7 @@ extern "C"
     PLATFORM_API bool window_inject_key(PlatformWindow *w, int key, bool down, int mods);
     PLATFORM_API bool window_inject_char(PlatformWindow *w, uint32_t codepoint);
     PLATFORM_API bool window_inject_text(PlatformWindow *w, const char *utf8);
+    PLATFORM_API bool window_inject_text_edit(PlatformWindow *w, const char *utf8, int cursor);
     PLATFORM_API bool window_inject_drop(PlatformWindow *w, const char *const *paths, int count);
 
     /* ========================================================================== */
