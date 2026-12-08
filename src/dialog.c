@@ -12,6 +12,7 @@
 #include "error_internal.h"
 
 #include <stdio.h>
+#include <wchar.h>
 #include <stdlib.h>
 #include <string.h>
 
