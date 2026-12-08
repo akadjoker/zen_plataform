@@ -123,6 +123,10 @@ bool backend_primary_supported(void);
 bool backend_primary_set(const char *utf8, size_t len);
 void *backend_primary_get(size_t *size);
 
+/* whether this program is the owner of the selection `which` (SELECTION_*): it set content and has not given it up, and no
+   other program has taken it (a backend that is told of that calls core_selection_lost). Costs a local read, no round trip. */
+bool backend_selection_owned(int which);
+
 /* monitors - one shared virtual coordinate space */
 int backend_monitor_count(void);
 bool backend_monitor_info(int index, MonitorInfo *out);

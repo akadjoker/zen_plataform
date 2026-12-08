@@ -184,8 +184,22 @@ extern "C"
            data.edit.cursor the caret as a byte offset in it. An empty text ends the
            composition, by commit or cancel; what was committed arrives as EVENT_CHAR.
            Draw the composition, underlined, at the text caret. */
-        EVENT_TEXT_EDIT
+        EVENT_TEXT_EDIT,
+
+        /* Another program took the CLIPBOARD or the PRIMARY selection from this one (data.selection.which says which one,
+           a SelectionKind): what the program offered with clipboard_set* or clipboard_set_primary is not on offer any more.
+           A GUI that marks "my text is the selection" can clear the mark. Every window gets it once, in the frame that
+           follows (a window created after the loss does not hear about it). Not raised when the program gives the
+           selection up itself (clipboard_set(NULL)) or replaces its own content, and not where there is nothing to lose
+           (see "Clipboard" below for the platforms). clipboard_owns asks the same without waiting for the event. */
+        EVENT_SELECTION_LOST
     } EventType;
+
+    typedef enum
+    {
+        SELECTION_CLIPBOARD, /* copy and paste: clipboard_set, clipboard_get and the clipboard_*_data calls */
+        SELECTION_PRIMARY    /* what is selected, pasted with the middle button: clipboard_set_primary */
+    } SelectionKind;
 
     typedef enum
     {
@@ -260,6 +274,10 @@ extern "C"
                 char text[64];
                 int cursor;
             } edit;
+            struct
+            {
+                int which; /* SelectionKind */
+            } selection;
         } data;
     } Event;
 
@@ -449,8 +467,9 @@ extern "C"
            the server never sent is due; the keyboard's own auto-repeat arrives as events and needs nothing (Wayland has no
            server-side repeat: the sleep ends in time for each repeat the library makes itself, false);
          - a drag-and-drop whose source never sends the files (X11): false when the five seconds it is given are up;
-         - clipboard transfers in progress are served by the events they raise (true), a paste in progress is a call that
-           does not return to the loop; input-method pre-edit and cursor shape changes arrive as events or are done by the
+         - clipboard transfers in progress are served by the events they raise (true; on Wayland what a reader's pipe takes
+           is written inside the wait, without returning, and the wait also ends in time for the deadline of a reader that
+           stopped reading), a paste in progress is a call that does not return to the loop; input-method pre-edit and cursor shape changes arrive as events or are done by the
            call that asks for them; live resize on Windows runs inside the OS and is served by the live callback (the wait is
            not called then).
        Not waited on, so documented rather than hidden: an input method that talks over a socket of its own instead of the X
@@ -1285,8 +1304,40 @@ extern "C"
        selection target, on Windows a registered clipboard format. Types other than
        text are not supported on Android and the web, where the data stays inside the
        app. The platform keeps its own copy of what you set. Reading blocks while
-       another application answers (X11 waits up to one second per step); the owner
-       must keep running its event loop for others to be able to paste.
+       another application answers (X11 and Wayland wait up to one second per step, and 10 s and 4 ms
+       for every KB for a whole transfer; an owner that did not answer is not asked again for 10 s);
+       the owner must keep running its event loop (window_begin_frame, or platform_wait_events)
+       for others to be able to paste.
+
+       Wayland (wl_data_device, and zwp_primary_selection for PRIMARY; one code serves both):
+         - Types. Text is offered as text/plain;charset=utf-8, text/plain, UTF8_STRING, TEXT (UTF-8 all four) and
+           STRING (Latin-1, ? for what does not fit), and read from the first of these an owner lists
+           (a text/plain;charset=iso-8859-1 is not text). Any other type is offered and read under its own name; at
+           most 8 items, names up to 255 bytes. clipboard_has_data needs no round trip.
+         - The selection is a source tied to the connection, not to a window: destroying the window that was
+           in focus when the program copied keeps the content on offer, and a program that has no window left but
+           waits for events (platform_wait_events) still serves it. It goes with platform_shutdown or the end of
+           the process: the protocol has nothing like a clipboard manager that could keep it, so a program that wants
+           its text to outlive it must hand it to a helper (wl-copy, or a manager with wlr-data-control) itself.
+         - A compositor takes a selection only for the client whose window has the keyboard focus, on the serial of a
+           recent key press, button press or focus change of this program (the library quotes the last one it
+           saw). Without them the request is ignored (GNOME) or the source is cancelled at once (wlroots, KDE, which
+           raises EVENT_SELECTION_LOST); the call has returned true by then, for the protocol has no answer to a
+           request. The program still reads its own text back, as the owner does, and other programs do not see it:
+           call clipboard_set from the handling of the key or button that asked for the copy.
+         - What other programs offer reaches only a program with the keyboard focus (the compositor sends it
+           when the focus arrives): a program that never had the focus reads "".
+         - Writing: what other programs read from us is written from the event loop into pipes that never block. A
+           reader that stops reading does not hold the program up (its transfer is dropped after 10 s and 4 ms for every
+           KB, the same as a read), up to 16 readers at a time, and a reader that closes its pipe raises no SIGPIPE.
+         - Reading: the end of the data is the owner closing the pipe. An owner that dies in the middle leaves a
+           shorter text and nothing says so (a PNG that was cut fails to decode); a read gives up on an owner
+           that sends nothing for a second, or whose whole transfer takes more than 10 s and 4 ms for every KB.
+         - clipboard_owns and EVENT_SELECTION_LOST: true from a set until another program takes the selection (the
+           compositor cancels the source). A compositor that ignores a set silently leaves it true.
+       X11: the owner is a hidden window, so the content survives the window; clipboard_owns and the event follow the
+       SelectionClear another program causes. The fake backend of the tests has fake_selection_taken. Windows, Android and
+       the web cannot tell that a selection was taken: no event, clipboard_owns false.
 
        The web: a page cannot read the clipboard at will, and the asynchronous API (navigator.clipboard) is not there on a page
        opened over plain http. clipboard_get returns what the program put there, or the text the browser handed the page in a
@@ -1349,17 +1400,24 @@ extern "C"
        and sets no error, where there is no primary selection; false with platform_get_error() when it could not be set
        (out of memory, no ownership on X11; on Wayland the compositor accepts a selection only from the window that has
        the keyboard focus, on the strength of its last key or button press: call it while the window is focused, from the
-       handling of the mouse button or key that made the selection). The text is served while the program runs its event loop
-       (window_begin_frame), as the clipboard is, and it is gone when the program ends: nothing keeps the primary
-       selection after its owner.
+       handling of the mouse button or key that made the selection; the same rules as for the clipboard, see above). The text
+       is served while the program runs its event loop (window_begin_frame), as the clipboard is, and it is gone when the
+       program ends: nothing keeps the primary selection after its owner. Text goes out under the same names as the
+       clipboard's.
 
        clipboard_get_primary: the text of the primary selection, ours or another program's; "" when nobody owns it, it holds no
        text, a read failed, or there is none on this platform: it never returns NULL. The string belongs to the platform and
        is valid until the next clipboard_get_primary. Reading from another program blocks as clipboard_get does and has the same
-       protections: one second per step on X11, a deadline for the whole of a transfer by INCR, a limit on the size, an owner that
+       protections: one second per step on X11 and Wayland, a deadline for the whole of a transfer (INCR on X11, the pipe on Wayland), a limit on the size, an owner that
        did not answer is not asked again for a while. A click of the middle button is the moment to read it (EVENT_MOUSE_BUTTON,
        MOUSE_MIDDLE), not every frame. */
     PLATFORM_API bool clipboard_has_primary_support(void);
+
+    /* True while this program is the owner of the selection: it set content (clipboard_set, clipboard_set_items, ...,
+       clipboard_set_primary) and has not given it up, and no other program has taken the selection since. A local read, no
+       round trip. The program learns of the loss in the same frame as EVENT_SELECTION_LOST, and this answers false from then on.
+       See "Clipboard" for what each platform knows. */
+    PLATFORM_API bool clipboard_owns(SelectionKind which);
     PLATFORM_API bool clipboard_set_primary(const char *utf8);
     PLATFORM_API const char *clipboard_get_primary(void);
 

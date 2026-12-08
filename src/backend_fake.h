@@ -36,6 +36,10 @@ void fake_text_input_rect(PlatformWindow *w, int out[4]);
 void fake_resize(PlatformWindow *w, int width, int height);    /* EVENT_WINDOW_RESIZE, screen coords */
 void fake_fb_resize(PlatformWindow *w, int width, int height); /* EVENT_WINDOW_FB_RESIZE, pixels */
 
+/* Another program takes the selection (SELECTION_CLIPBOARD or SELECTION_PRIMARY) from the program: what it offered is gone and
+   every window gets EVENT_SELECTION_LOST at its next frame. Nothing happens when the program owns nothing of that kind. */
+void fake_selection_taken(int which);
+
 /* Number of swaps performed so far; used to confirm the app_run frame cycle. */
 int fake_swap_count(PlatformWindow *w);
 

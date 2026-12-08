@@ -919,6 +919,97 @@ static void test_stale_selection_clear(void)
         window_destroy(w);
 }
 
+/* The frames of ~100 ms, counting the EVENT_SELECTION_LOST of each kind that the window is told of */
+static void count_lost(PlatformWindow *w, int *clipboard, int *primary)
+{
+    for (int i = 0; i < 20; i++)
+    {
+        window_begin_frame(w);
+        Event e;
+        while (poll_event(w, &e))
+            if (e.type == EVENT_SELECTION_LOST)
+                (e.data.selection.which == SELECTION_PRIMARY ? primary : clipboard)[0]++;
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+}
+
+/* Another program taking the CLIPBOARD or PRIMARY from us: SelectionClear raises EVENT_SELECTION_LOST, clipboard_owns turns
+   false; what we gave up or replaced ourselves, and the stale clear that follows, are no loss. */
+static void test_selection_lost(void)
+{
+    PlatformWindow *w = window_create(&(WindowConfig){.title = "selection lost", .width = 64, .height = 64});
+    CHECK(w != NULL);
+    int c = 0, p = 0;
+    clipboard_set(NULL);
+    clipboard_set_primary(NULL);
+    count_lost(w, &c, &p);
+    CHECK(!clipboard_owns(SELECTION_CLIPBOARD) && !clipboard_owns(SELECTION_PRIMARY));
+
+    clipboard_set("ours");
+    CHECK(clipboard_set_primary("selected"));
+    CHECK(clipboard_owns(SELECTION_CLIPBOARD) && clipboard_owns(SELECTION_PRIMARY));
+    clipboard_set("ours again"); /* replaced by ourselves */
+    clipboard_set("a");
+    clipboard_set(NULL); /* given up, then taken again: the SelectionClear of the first is stale */
+    clipboard_set("b");
+    clipboard_set_primary(NULL);
+    CHECK(clipboard_owns(SELECTION_CLIPBOARD) && !clipboard_owns(SELECTION_PRIMARY));
+    count_lost(w, &c, &p);
+    CHECK(c == 0 && p == 0);
+    CHECK(clipboard_owns(SELECTION_CLIPBOARD) && strcmp(clipboard_get(), "b") == 0);
+    CHECK(clipboard_set_primary("selected again"));
+
+    /* another program takes the CLIPBOARD: one event, the primary selection is still ours */
+    pid_t pid = spawn_text_owner("CLIPBOARD", OWN_SMALL, "theirs");
+    CHECK(pid > 0);
+    count_lost(w, &c, &p);
+    CHECK(c == 1 && p == 0);
+    CHECK(!clipboard_owns(SELECTION_CLIPBOARD) && clipboard_owns(SELECTION_PRIMARY));
+    CHECK(strcmp(clipboard_get(), "theirs") == 0);
+    if (pid > 0)
+    {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+
+    /* and the PRIMARY selection */
+    c = p = 0;
+    pid = spawn_text_owner("PRIMARY", OWN_SMALL, "their selection");
+    CHECK(pid > 0);
+    count_lost(w, &c, &p);
+    CHECK(c == 0 && p == 1);
+    CHECK(!clipboard_owns(SELECTION_PRIMARY));
+    if (pid > 0)
+    {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+
+    /* taking it back and losing it again is a second event, and a window made after a loss is not told of it */
+    c = p = 0;
+    clipboard_set("back");
+    CHECK(clipboard_owns(SELECTION_CLIPBOARD));
+    pid = spawn_text_owner("CLIPBOARD", OWN_SMALL, "again theirs");
+    CHECK(pid > 0);
+    count_lost(w, &c, &p);
+    PlatformWindow *w2 = window_create(&(WindowConfig){.title = "late", .width = 64, .height = 64});
+    int c2 = 0, p2 = 0;
+    count_lost(w2, &c2, &p2);
+    CHECK(c == 1 && c2 == 0 && p2 == 0);
+    if (w2)
+        window_destroy(w2);
+    if (pid > 0)
+    {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    clipboard_set(NULL);
+    clipboard_set_primary(NULL);
+    if (w)
+        window_destroy(w);
+}
+
 int main(void)
 {
     if (!platform_init())
@@ -934,6 +1025,7 @@ int main(void)
     test_primary_owner_dies();
     test_primary_we_own();
     test_stale_selection_clear();
+    test_selection_lost();
     platform_shutdown();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

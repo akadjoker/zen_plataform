@@ -872,6 +872,14 @@ void backend_set_mouse_mode(BackendWindow *b, int mode)
     (void)mode;
 }
 
+/* Nothing here tells the program that another one took the clipboard: it never raises EVENT_SELECTION_LOST, and does not say it
+   owns anything (see "Clipboard" in platform.h). */
+bool backend_selection_owned(int which)
+{
+    (void)which;
+    return false;
+}
+
 /* There is no primary selection here (the middle button pastes nothing): the calls say so (clipboard_has_primary_support). */
 bool backend_primary_supported(void)
 {
