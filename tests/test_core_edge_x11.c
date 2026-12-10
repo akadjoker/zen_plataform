@@ -1605,7 +1605,8 @@ static void test_drag_outside(void)
         XSync(d, False);
         time_sleep(20);
         window_begin_frame(w);
-        int want_x = (tx >= 1280 ? 1279 : tx) - rx, want_y = (ty >= 800 ? 799 : ty) - ry;
+        const int sw = DisplayWidth(d, DefaultScreen(d)), sh = DisplayHeight(d, DefaultScreen(d));
+        int want_x = (tx >= sw ? sw - 1 : tx) - rx, want_y = (ty >= sh ? sh - 1 : ty) - ry;
         CHECK(mouse_x(w) == want_x && mouse_y(w) == want_y);
         CHECK(mouse_button_down(w, MOUSE_LEFT));
     }

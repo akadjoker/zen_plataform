@@ -1076,7 +1076,8 @@ BackendWindow *backend_create(const WindowConfig *cfg)
 
     XSetWindowAttributes swa = {0};
     swa.colormap = b->colormap;
-    swa.background_pixel = 0;
+    swa.background_pixmap = None;
+    swa.bit_gravity = NorthWestGravity;
     swa.border_pixel = 0;
     swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask |
                      ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
@@ -1110,7 +1111,7 @@ BackendWindow *backend_create(const WindowConfig *cfg)
 
     b->win = XCreateWindow(g.dpy, g.root, x, y, (unsigned)w, (unsigned)h, 0,
                            vi->depth, InputOutput, vi->visual,
-                           CWColormap | CWEventMask | CWBackPixel | CWBorderPixel, &swa);
+                           CWColormap | CWEventMask | CWBackPixmap | CWBitGravity | CWBorderPixel, &swa);
     if (cfg->render == RENDER_GL)
         XFree(vi);
     if (!b->win)
