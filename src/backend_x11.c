@@ -3116,6 +3116,12 @@ void backend_make_current_on(BackendWindow *target, BackendWindow *context)
         glXMakeCurrent(g.dpy, target->win, context->glc);
 }
 
+bool backend_frame_ready(BackendWindow *b)
+{
+    (void)b;
+    return true;
+}
+
 void backend_set_vsync(BackendWindow *b, bool on)
 {
     int interval = on ? 1 : 0;
