@@ -37,6 +37,7 @@ bool backend_wait_events(int64_t timeout_ns);
 void backend_wake(void);
 
 void backend_swap(BackendWindow *b);
+bool backend_frame_ready(BackendWindow *b); /* a swap now would not wait for the display */
 
 /* geometry - two distinct sizes (see hi-DPI gotcha) */
 void backend_get_size(BackendWindow *b, int *w, int *h); /* screen coords */

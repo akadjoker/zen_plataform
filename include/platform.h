@@ -435,6 +435,11 @@ extern "C"
        top of each frame when driving the loop manually. */
     PLATFORM_API void window_begin_frame(PlatformWindow *w);
     PLATFORM_API void window_swap(PlatformWindow *w);
+    /* Whether the display has taken the last frame and wants another: window_swap would not wait. False only with vsync on, where
+       the backend knows (Wayland: until the compositor's frame callback; a covered or minimized window gets none, and is ready
+       once a second). A loop with other work than drawing asks before it draws, does that work meanwhile, and sleeps in
+       platform_wait_events, which returns when the answer changes after a false. Elsewhere always true. */
+    PLATFORM_API bool window_frame_ready(PlatformWindow *w);
 
     /* Frame loop. The callback runs once per frame. On desktop this owns the while
        loop; on platforms where the system owns the loop it registers the callback.
