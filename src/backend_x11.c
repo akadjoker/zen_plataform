@@ -34,6 +34,8 @@
 #include <X11/extensions/Xrandr.h>
 #include <X11/Xresource.h>
 #include <GL/glx.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
 
 #include <limits.h>
 #include <locale.h>
@@ -157,6 +159,11 @@ static struct
     glXSwapIntervalMESAProc swap_mesa;
     glXSwapIntervalSGIProc swap_sgi;
 
+    bool egl_tried;
+    bool use_egl;
+    bool egl_surfaceless;
+    EGLDisplay egl;
+
     Cursor cursors[CURSOR_COUNT]; /* created on first use, shared by every window */
 
     Window helper; /* unmapped window that owns the CLIPBOARD and PRIMARY selections */
@@ -177,6 +184,9 @@ struct BackendWindow
     Window win;
     GLXContext glc;
     GLXFBConfig fb;  /* kept with the settings for contexts that share with glc */
+    EGLContext eglc;
+    EGLSurface egls;
+    EGLConfig eglcfg;
     GLConfig gl_cfg;
     Colormap colormap;
     XIC xic;
@@ -586,6 +596,149 @@ static GLXContext create_context(GLXFBConfig fb, const GLConfig *gl, GLXContext 
     return c;
 }
 
+static bool word_in(const char *list, const char *name)
+{
+    size_t n = strlen(name);
+    for (const char *p = list; p && *p;)
+    {
+        const char *end = strchr(p, ' ');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == n && strncmp(p, name, n) == 0)
+            return true;
+        p = end ? end + 1 : p + len;
+    }
+    return false;
+}
+
+static bool egl_load(void)
+{
+    if (g.egl_tried)
+        return g.use_egl;
+    g.egl_tried = true;
+    const char *api = getenv("ZEN_GL_API");
+    if (api && strcmp(api, "glx") == 0)
+        return false;
+    PFNEGLGETPLATFORMDISPLAYEXTPROC get_display =
+        (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (!get_display || !word_in(eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS), "EGL_EXT_platform_x11"))
+        return false;
+    EGLDisplay d = get_display(EGL_PLATFORM_X11_EXT, g.dpy, NULL);
+    EGLint major = 0, minor = 0;
+    if (d == EGL_NO_DISPLAY || !eglInitialize(d, &major, &minor))
+        return false;
+    const char *ext = eglQueryString(d, EGL_EXTENSIONS);
+    if (!(major > 1 || minor >= 5 || word_in(ext, "EGL_KHR_create_context")))
+    {
+        eglTerminate(d);
+        return false;
+    }
+    g.egl = d;
+    g.egl_surfaceless = word_in(ext, "EGL_KHR_surfaceless_context");
+    g.use_egl = true;
+    return true;
+}
+
+static GLProfile gl_profile(const GLConfig *gl)
+{
+    return gl->profile == GL_PROFILE_DEFAULT ? GL_PROFILE_CORE : gl->profile;
+}
+
+static void egl_bind(const GLConfig *gl)
+{
+    eglBindAPI(gl_profile(gl) == GL_PROFILE_ES ? EGL_OPENGL_ES_API : EGL_OPENGL_API);
+}
+
+static EGLConfig egl_choose_config(const GLConfig *gl, XVisualInfo **out_vi)
+{
+    *out_vi = NULL;
+    EGLint renderable = EGL_OPENGL_BIT;
+    if (gl_profile(gl) == GL_PROFILE_ES)
+        renderable = gl->major == 0 || gl->major >= 3 ? EGL_OPENGL_ES3_BIT_KHR : EGL_OPENGL_ES2_BIT;
+    const EGLint attribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, renderable,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
+        EGL_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
+        EGL_SAMPLES, gl->msaa > 0 ? gl->msaa : 0,
+        EGL_NONE};
+    EGLConfig configs[64];
+    EGLint count = 0;
+    if (!eglChooseConfig(g.egl, attribs, configs, 64, &count) || count <= 0)
+    {
+        error_set("no EGL configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        return NULL;
+    }
+    EGLConfig chosen = NULL;
+    for (EGLint i = 0; i < count; i++)
+    {
+        EGLint id = 0;
+        if (!eglGetConfigAttrib(g.egl, configs[i], EGL_NATIVE_VISUAL_ID, &id) || id == 0)
+            continue;
+        XVisualInfo tmpl = {0};
+        tmpl.visualid = (VisualID)id;
+        tmpl.screen = g.screen;
+        int n = 0;
+        XVisualInfo *vi = XGetVisualInfo(g.dpy, VisualIDMask | VisualScreenMask, &tmpl, &n);
+        if (!vi || n <= 0)
+            continue;
+        if (vi->class == TrueColor && (!*out_vi || (vi->depth == DefaultDepth(g.dpy, g.screen) && (*out_vi)->depth != vi->depth)))
+        {
+            if (*out_vi)
+                XFree(*out_vi);
+            *out_vi = vi;
+            chosen = configs[i];
+            if (vi->depth == DefaultDepth(g.dpy, g.screen))
+                break;
+        }
+        else
+            XFree(vi);
+    }
+    if (!chosen)
+        error_set("no EGL configuration has an X visual");
+    return chosen;
+}
+
+static EGLContext egl_create_context(EGLConfig config, const GLConfig *gl, EGLContext share)
+{
+    GLProfile profile = gl_profile(gl);
+    int major = gl->major;
+    int minor = gl->minor;
+    if (major == 0)
+    {
+        major = 3;
+        minor = profile == GL_PROFILE_ES ? 0 : 3;
+    }
+    const char *name = profile == GL_PROFILE_COMPAT ? "compatibility" : profile == GL_PROFILE_ES ? "ES" : "core";
+    EGLint attribs[11];
+    int n = 0;
+    attribs[n++] = EGL_CONTEXT_MAJOR_VERSION_KHR;
+    attribs[n++] = major;
+    attribs[n++] = EGL_CONTEXT_MINOR_VERSION_KHR;
+    attribs[n++] = minor;
+    if (profile != GL_PROFILE_ES)
+    {
+        attribs[n++] = EGL_CONTEXT_OPENGL_PROFILE_MASK_KHR;
+        attribs[n++] = profile == GL_PROFILE_COMPAT ? EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT_KHR
+                                                    : EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR;
+    }
+    if (gl->debug)
+    {
+        attribs[n++] = EGL_CONTEXT_FLAGS_KHR;
+        attribs[n++] = EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR;
+    }
+    attribs[n] = EGL_NONE;
+    egl_bind(gl);
+    EGLContext c = eglCreateContext(g.egl, config, share ? share : EGL_NO_CONTEXT, attribs);
+    if (c == EGL_NO_CONTEXT)
+    {
+        error_set("cannot create an OpenGL %s %d.%d context%s (EGL 0x%x)", name, major, minor, gl->debug ? " with debug" : "",
+                  (unsigned)eglGetError());
+        return NULL;
+    }
+    return c;
+}
+
 /* ========================================================================== */
 /*  init / shutdown                                                           */
 /* ========================================================================== */
@@ -776,6 +929,11 @@ void backend_shutdown(void)
         XDestroyWindow(g.dpy, g.helper);
     if (g.xim)
         XCloseIM(g.xim);
+    if (g.egl && !g.io_lost)
+    {
+        eglMakeCurrent(g.egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglTerminate(g.egl);
+    }
     if (g.dpy)
         XCloseDisplay(g.dpy);
     if (g.prev_io || g.io_lost)
@@ -1038,6 +1196,7 @@ BackendWindow *backend_create(const WindowConfig *cfg)
     /* Pixel and Vulkan windows take the default TrueColor visual (no GLX involved);
        GL windows take the visual of a chosen framebuffer config. */
     GLXFBConfig fb = NULL;
+    EGLConfig eglcfg = NULL;
     XVisualInfo vinfo;
     XVisualInfo *vi;
     if (cfg->render != RENDER_GL)
@@ -1048,6 +1207,12 @@ BackendWindow *backend_create(const WindowConfig *cfg)
             error_set("no TrueColor visual");
             return NULL;
         }
+    }
+    else if (egl_load())
+    {
+        eglcfg = egl_choose_config(&cfg->gl, &vi);
+        if (!eglcfg)
+            return NULL;
     }
     else
     {
@@ -1190,15 +1355,35 @@ BackendWindow *backend_create(const WindowConfig *cfg)
     }
     else if (cfg->render == RENDER_GL)
     {
-        b->fb = fb;
         b->gl_cfg = cfg->gl;
-        b->glc = create_context(fb, &cfg->gl, NULL);
-        if (!b->glc)
+        if (g.use_egl)
         {
-            backend_destroy(b);
-            return NULL;
+            b->eglcfg = eglcfg;
+            b->eglc = egl_create_context(eglcfg, &cfg->gl, NULL);
+            if (b->eglc)
+            {
+                b->egls = eglCreateWindowSurface(g.egl, eglcfg, (EGLNativeWindowType)b->win, NULL);
+                if (b->egls == EGL_NO_SURFACE)
+                    error_set("cannot create the EGL window surface (EGL 0x%x)", (unsigned)eglGetError());
+            }
+            if (!b->eglc || b->egls == EGL_NO_SURFACE)
+            {
+                backend_destroy(b);
+                return NULL;
+            }
+            eglMakeCurrent(g.egl, b->egls, b->egls, b->eglc);
         }
-        glXMakeCurrent(g.dpy, b->win, b->glc);
+        else
+        {
+            b->fb = fb;
+            b->glc = create_context(fb, &cfg->gl, NULL);
+            if (!b->glc)
+            {
+                backend_destroy(b);
+                return NULL;
+            }
+            glXMakeCurrent(g.dpy, b->win, b->glc);
+        }
     }
 
     apply_window_kind(b, cfg);
@@ -1278,7 +1463,17 @@ void backend_destroy(BackendWindow *b)
         XDestroyImage(b->image);
     if (b->gc)
         XFreeGC(g.dpy, b->gc);
-    if (b->render == RENDER_GL && !g.io_lost)
+    if (b->render == RENDER_GL && !g.io_lost && g.use_egl)
+    {
+        egl_bind(&b->gl_cfg);
+        if ((b->eglc && eglGetCurrentContext() == b->eglc) || (b->egls && eglGetCurrentSurface(EGL_DRAW) == b->egls))
+            eglMakeCurrent(g.egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (b->egls)
+            eglDestroySurface(g.egl, b->egls);
+        if (b->eglc)
+            eglDestroyContext(g.egl, b->eglc);
+    }
+    else if (b->render == RENDER_GL && !g.io_lost)
     {
         /* Leave another window's context current, unless it draws to this window. */
         if (glXGetCurrentContext() == b->glc || glXGetCurrentDrawable() == b->win)
@@ -2847,7 +3042,7 @@ void *backend_native_handle(BackendWindow *b, NativeHandleType type)
     case NATIVE_WINDOW:
         return (void *)(uintptr_t)b->win;
     case NATIVE_GL_CONTEXT:
-        return b->glc;
+        return g.use_egl ? (void *)b->eglc : (void *)b->glc;
     }
     return NULL;
 }
@@ -2883,7 +3078,12 @@ bool backend_vulkan_create_surface(BackendWindow *b, void *instance, const void 
 void backend_swap(BackendWindow *b)
 {
     if (b->render == RENDER_GL && !g.io_lost)
-        glXSwapBuffers(g.dpy, b->win);
+    {
+        if (g.use_egl)
+            eglSwapBuffers(g.egl, b->egls);
+        else
+            glXSwapBuffers(g.dpy, b->win);
+    }
 }
 
 /* ========================================================================== */
@@ -2892,13 +3092,27 @@ void backend_swap(BackendWindow *b)
 
 void backend_make_current(BackendWindow *b)
 {
-    if (b->render == RENDER_GL && !g.io_lost)
+    if (b->render != RENDER_GL || g.io_lost)
+        return;
+    if (g.use_egl)
+    {
+        egl_bind(&b->gl_cfg);
+        eglMakeCurrent(g.egl, b->egls, b->egls, b->eglc);
+    }
+    else
         glXMakeCurrent(g.dpy, b->win, b->glc);
 }
 
 void backend_make_current_on(BackendWindow *target, BackendWindow *context)
 {
-    if (target->render == RENDER_GL && context->render == RENDER_GL && !g.io_lost)
+    if (target->render != RENDER_GL || context->render != RENDER_GL || g.io_lost)
+        return;
+    if (g.use_egl)
+    {
+        egl_bind(&context->gl_cfg);
+        eglMakeCurrent(g.egl, target->egls, target->egls, context->eglc);
+    }
+    else
         glXMakeCurrent(g.dpy, target->win, context->glc);
 }
 
@@ -2907,6 +3121,19 @@ void backend_set_vsync(BackendWindow *b, bool on)
     int interval = on ? 1 : 0;
     if (b->render != RENDER_GL || g.io_lost)
         return;
+    if (g.use_egl)
+    {
+        egl_bind(&b->gl_cfg);
+        EGLContext context = eglGetCurrentContext();
+        EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
+        bool other = draw != b->egls;
+        if (other)
+            eglMakeCurrent(g.egl, b->egls, b->egls, b->eglc);
+        eglSwapInterval(g.egl, interval);
+        if (other)
+            eglMakeCurrent(g.egl, draw, read, context);
+        return;
+    }
     if (g.swap_ext)
         g.swap_ext(g.dpy, b->win, interval);
     else if (g.swap_mesa)
@@ -2917,6 +3144,8 @@ void backend_set_vsync(BackendWindow *b, bool on)
 
 void *backend_gl_proc_address(const char *name)
 {
+    if (g.use_egl)
+        return (void *)eglGetProcAddress(name);
     return (void *)glXGetProcAddressARB((const GLubyte *)name);
 }
 
@@ -2924,10 +3153,42 @@ struct BackendGLWorker
 {
     GLXContext glc;
     GLXPbuffer pbuffer; /* a context needs a drawable to be current; nothing is drawn to it */
+    EGLContext eglc;
+    EGLSurface egls;
+    GLConfig gl_cfg;
 };
+
+static BackendGLWorker *egl_worker_create(BackendWindow *b)
+{
+    EGLint types = 0;
+    eglGetConfigAttrib(g.egl, b->eglcfg, EGL_SURFACE_TYPE, &types);
+    bool pbuffer = (types & EGL_PBUFFER_BIT) != 0;
+    if (!pbuffer && !g.egl_surfaceless)
+        return NULL;
+    BackendGLWorker *worker = calloc(1, sizeof(*worker));
+    if (!worker)
+        return NULL;
+    worker->gl_cfg = b->gl_cfg;
+    worker->eglc = egl_create_context(b->eglcfg, &b->gl_cfg, b->eglc);
+    worker->egls = EGL_NO_SURFACE;
+    if (worker->eglc && pbuffer)
+    {
+        const EGLint attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+        worker->egls = eglCreatePbufferSurface(g.egl, b->eglcfg, attribs);
+    }
+    if (!worker->eglc || (pbuffer && worker->egls == EGL_NO_SURFACE))
+    {
+        backend_gl_worker_destroy(worker);
+        return NULL;
+    }
+    wake_if_queued();
+    return worker;
+}
 
 BackendGLWorker *backend_gl_worker_create(BackendWindow *b)
 {
+    if (g.use_egl)
+        return b->render == RENDER_GL && b->eglc ? egl_worker_create(b) : NULL;
     int drawables = 0;
     if (b->render != RENDER_GL || !b->glc ||
         glXGetFBConfigAttrib(g.dpy, b->fb, GLX_DRAWABLE_TYPE, &drawables) != Success ||
@@ -2953,6 +3214,14 @@ BackendGLWorker *backend_gl_worker_create(BackendWindow *b)
 
 bool backend_gl_worker_make_current(BackendGLWorker *worker, bool current)
 {
+    if (g.use_egl)
+    {
+        egl_bind(&worker->gl_cfg);
+        EGLBoolean done = current ? eglMakeCurrent(g.egl, worker->egls, worker->egls, worker->eglc)
+                                  : eglMakeCurrent(g.egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        wake_if_queued();
+        return done == EGL_TRUE;
+    }
     Bool ok = current ? glXMakeContextCurrent(g.dpy, worker->pbuffer, worker->pbuffer, worker->glc)
                       : glXMakeContextCurrent(g.dpy, None, None, NULL);
     wake_if_queued();
@@ -2961,6 +3230,10 @@ bool backend_gl_worker_make_current(BackendGLWorker *worker, bool current)
 
 void backend_gl_worker_destroy(BackendGLWorker *worker)
 {
+    if (worker->egls)
+        eglDestroySurface(g.egl, worker->egls);
+    if (worker->eglc)
+        eglDestroyContext(g.egl, worker->eglc);
     if (worker->pbuffer)
         glXDestroyPbuffer(g.dpy, worker->pbuffer);
     if (worker->glc)
