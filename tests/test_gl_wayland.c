@@ -20,8 +20,12 @@
 #define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_RGBA 0x1908
 #define GL_UNSIGNED_BYTE 0x1401
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_BACK_LEFT 0x0402
+#define GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE 0x8215
 
 typedef void (*GetIntegerv)(unsigned name, int *out);
+typedef void (*GetFramebufferAttachmentParameteriv)(unsigned target, unsigned attachment, unsigned name, int *out);
 typedef const unsigned char *(*GetString)(unsigned name);
 typedef void (*ClearColor)(float r, float g, float b, float a);
 typedef void (*Clear)(unsigned mask);
@@ -145,6 +149,39 @@ static void test_msaa(void)
     CHECK(geti(GL_SAMPLE_BUFFERS) == 1);
     CHECK(geti(GL_SAMPLES) >= 4);
     window_destroy(w);
+}
+
+static int back_alpha_bits(void)
+{
+    GetFramebufferAttachmentParameteriv get =
+        (GetFramebufferAttachmentParameteriv)gl_proc_address("glGetFramebufferAttachmentParameteriv");
+    CHECK(get != NULL);
+    int bits = -1;
+    if (get)
+        get(GL_FRAMEBUFFER, GL_BACK_LEFT, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE, &bits);
+    return bits;
+}
+
+/* The compositor blends a surface with an alpha channel with what is behind it:
+   an opaque window has none, so the alpha a program leaves in the back buffer
+   does not show the desktop through the window. GLConfig.alpha asks for it. */
+static void test_alpha(void)
+{
+    PlatformWindow *w = make((GLConfig){0});
+    CHECK(w != NULL);
+    if (w)
+    {
+        CHECK(back_alpha_bits() == 0);
+        window_destroy(w);
+    }
+
+    w = make((GLConfig){.alpha = true});
+    CHECK(w != NULL);
+    if (w)
+    {
+        CHECK(back_alpha_bits() == 8);
+        window_destroy(w);
+    }
 }
 
 static void test_failures(void)
@@ -320,6 +357,7 @@ int main(void)
     test_profiles();
     test_debug();
     test_msaa();
+    test_alpha();
     test_failures();
     test_resize();
     test_one_context_two_windows();

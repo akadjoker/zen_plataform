@@ -57,6 +57,8 @@ bool framebuffer_load_bmp(Framebuffer *fb, const char *path)
     uint32_t compression = rd_u32(data + 30);
 
     bool top_down = rawh < 0;
+    if (rawh == INT32_MIN) /* its negation does not fit an int */
+        goto done;
     int h = top_down ? -rawh : rawh;
     if (w <= 0 || h <= 0 || compression != 0 || (bpp != 24 && bpp != 32))
         goto done;
@@ -121,5 +123,21 @@ bool framebuffer_save_bmp(const Framebuffer *fb, const char *path)
 
     bool ok = file_write(path, buf, file_size);
     free(buf);
+    return ok;
+}
+
+/* PNG or BMP, by the first bytes of the file (the PNG functions are in png.c). */
+bool framebuffer_load_image(Framebuffer *fb, const char *path)
+{
+    size_t size = 0;
+    uint8_t *data = path ? file_read(path, &size) : NULL;
+    if (!data)
+        return false;
+    bool png = size >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G';
+    bool bmp = size >= 2 && data[0] == 'B' && data[1] == 'M';
+    bool ok = png && framebuffer_decode_png(fb, data, size);
+    free(data);
+    if (!png && bmp)
+        ok = framebuffer_load_bmp(fb, path);
     return ok;
 }

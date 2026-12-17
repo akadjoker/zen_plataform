@@ -63,14 +63,15 @@ static int64_t mem_size(IoStream *s)
 
 static int64_t mem_seek(IoStream *s, int64_t offset, IoWhence whence)
 {
-    int64_t base = whence == IO_SEEK_SET ? 0 : whence == IO_SEEK_CUR ? (int64_t)s->u.mem.pos
-                                                                     : (int64_t)s->u.mem.size;
-    int64_t pos = base + offset;
-    if (pos < 0 || pos > (int64_t)s->u.mem.size)
+    int64_t size = (int64_t)s->u.mem.size;
+    int64_t base = whence == IO_SEEK_SET ? 0 : whence == IO_SEEK_CUR ? (int64_t)s->u.mem.pos : size;
+    /* tested before the sum: base + offset overflows for an offset near INT64_MAX or INT64_MIN */
+    if ((offset > 0 && offset > size - base) || (offset < 0 && offset < -base))
     {
         error_set("seek out of range");
         return -1;
     }
+    int64_t pos = base + offset;
     s->u.mem.pos = (size_t)pos;
     return pos;
 }
@@ -316,7 +317,8 @@ void *io_load(IoStream *s, size_t *out_size, bool close)
     uint8_t *buf;
     int64_t size = s->vt->size(s);
     int64_t pos = size >= 0 ? s->vt->seek(s, 0, IO_SEEK_CUR) : -1;
-    if (pos >= 0 && size >= pos && (uint64_t)(size - pos) < SIZE_MAX)
+    /* Nothing left by the size is not proof of an empty file: procfs and sysfs say 0 for files full of text. */
+    if (pos >= 0 && size > pos && (uint64_t)(size - pos) < SIZE_MAX)
         buf = load_sized(s, (size_t)(size - pos), &len);
     else
         buf = load_unsized(s, &len);
@@ -347,17 +349,28 @@ bool io_save_file(const char *path, const void *data, size_t size)
     if (!path)
         return false;
 #endif
-    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp)
+    char target[PATH_CAP];
+    path = io_platform_save_target(path, target, sizeof target);
+    if (!path)
+        return false;
+    /* A name of its own for each save. With one fixed "path.tmp", two saves of the same path (two threads, or two
+       instances of the program) wrote into the same file, and the one that renamed it first left the other with
+       nothing to rename: its save failed. */
+    if (snprintf(tmp, sizeof tmp, "%s" IO_TEMP_MARK "%llx.tmp", path, io_platform_unique()) >= (int)sizeof tmp)
         return error_set("path too long");
 
     IoStream *s = io_platform_open_file(tmp, IO_MODE_WRITE | IO_MODE_CREATE | IO_MODE_TRUNCATE);
     if (!s)
         return false;
+    io_platform_copy_mode(s, path); /* before any data: a file that was 0600 does not turn 0644 with the new content in it */
     bool ok = io_write(s, data, size) == size && io_flush(s);
     if (!io_close(s))
         ok = false;
     if (ok && io_platform_replace_file(tmp, path))
+    {
+        io_platform_clean_stale_temps(path);
         return true;
+    }
     io_platform_remove_file(tmp);
     return false;
 }

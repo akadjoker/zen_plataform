@@ -37,6 +37,12 @@ input method, the session in use untouched:
 tests/run_x11_isolated.sh build/tests/test_input_x11 build/tests/test_x11_window
 ```
 
+`tools/check.sh` is the one command that says whether the tree is good: the tests in a Release build and in an ASan + UBSan
+build, the threaded tests under ThreadSanitizer, and a MinGW cross-compile with `-Wall -Wextra` (compile only), one line per
+stage and a non-zero exit when one fails. Every test it starts goes through `tools/xvfb_run.sh` (an invisible Xvfb, no Wayland
+and no session of yours), and so should anything else you run from here: `tools/xvfb_run.sh build/tests/test_io`.
+`docs/SUSPEITAS.md` lists what looks wrong and is not proved.
+
 On Windows, from a Visual Studio developer prompt:
 
 ```sh
@@ -47,6 +53,18 @@ ctest --test-dir build -C Release
 
 The CRT is linked statically (`/MT`; `-static` with MinGW), so the executables
 import only DLLs that ship with Windows: no vcruntime, no SDL, no GLFW.
+
+On macOS (Xcode or the command line tools, CMake 3.16 or later), the same three commands build the native backend, which is
+Objective-C over AppKit (`src/backend_cocoa.m`, the only file of the library that is not C) and runs on macOS 11.0 or later
+(`-DCMAKE_OSX_DEPLOYMENT_TARGET=...` changes that). `-DPLATFORM_USE_FAKE=ON` builds the headless library there too. The tests of the
+window, OpenGL, the pixel surface, the keyboard and mouse, text input, the clipboard, drops, dialogs, window modes and looks, Vulkan and
+the toolkit's frames (`test_cocoa_window`, `test_gl_cocoa`, `test_gl_worker_cocoa`, `test_pixels_cocoa`, `test_input_cocoa`,
+`test_text_cocoa`, `test_clipboard_cocoa`, `test_drop_cocoa`, `test_dialog_cocoa`, `test_window_cocoa`, `test_vulkan_cocoa`,
+`test_ui_cocoa`, `test_wait_cocoa`) need a graphical session and skip without one; `test_cocoa_names` (the library's names against the headers of Cocoa, Carbon,
+OpenGL, QuartzCore and Mach, with a thread, a mutex and a condition variable) needs none and is built by the fake backend on macOS too;
+`test_ui_cocoa` writes the toolkit's software and GL frames as PNG files into `test-images/` of the build folder. There is no Mac among the machines it is developed
+on, so `.github/workflows/mac.yml` builds and tests it on a GitHub macOS runner. It runs only when it is started by hand (the Actions tab or `gh workflow run mac.yml --ref <branch>`; a push makes no run). `docs/MAC-PORT.md` says where the port stands (the
+phases, what the runner showed, what could not be verified, the next steps).
 
 ### Releases
 
@@ -65,9 +83,11 @@ version in `release_version`; the release is created on the chosen commit.
 | `-DBUILD_SHARED_LIBS=ON` | OFF | Build as a shared library |
 | `-DPLATFORM_BUILD_TESTS=ON` | ON | Build unit tests |
 | `-DPLATFORM_BUILD_EXAMPLES=ON` | ON | Build examples |
-| `-DPLATFORM_USE_FAKE=ON` | OFF | Use fake/headless backend |
+| `-DPLATFORM_USE_FAKE=ON` | OFF | Use fake/headless backend (also the way to build for macOS without a window, and for iOS) |
+| `-DCMAKE_OSX_DEPLOYMENT_TARGET=` | 11.0 | Oldest macOS the build runs on (macOS only) |
 | `-DPLATFORM_LINUX_BACKEND=wayland` | x11 | Window system on Linux: `x11` or `wayland` |
 | `-DPLATFORM_SANITIZE=ON` | OFF | Enable ASan + UBSan |
+| `-DPLATFORM_BUILD_COMPARE=ON` | OFF | Build the GLFW / SDL2 comparison programs of `bench/compare` (X11 only; they need those libraries); see `docs/COMPARACAO_CORE.md` and `tools/bench_compare.sh` |
 
 ### Platforms
 
@@ -78,7 +98,8 @@ version in `release_version`; the release is created on the chosen commit.
 | Windows | `backend_win32.c` | MSVC or MinGW, links opengl32+gdi32+user32+shell32; XInput is loaded at run time |
 | Web | `backend_web.c` | `emcmake cmake ..` for Emscripten |
 | Android | `backend_android.c` | NativeActivity + EGL + NDK glue |
-| macOS/iOS | none | not supported yet; only the headless fake backend builds (`-DPLATFORM_USE_FAKE=ON`) |
+| macOS | `backend_cocoa.m`, `dialog_cocoa.m` | in progress (macOS 11.0 or later; links Cocoa, CoreGraphics, OpenGL and QuartzCore). Compiled and run on a macOS runner (run 44160945847): windows (create, destroy, show, hide, title, size, position, limits, minimize, maximize, focus), the window events (close, resize, move, focus, minimize, maximize, restore, pointer enter and leave), high-DPI (size in points, framebuffer in pixels, content scale), monitors, the menu bar with Quit (Cmd+Q, which raises a close request), the live callback; OpenGL (a core 3.2 to 4.1 context, what any core request from 3.2 to 4.1 gives is a 4.1 one, or the legacy 2.1 one; depth, stencil, samples, vsync, one context for several windows, a shared context for a worker thread, the `zen_2d` renderer; a request macOS cannot meet fails with the reason), the pixel surface, keyboard (the key table from Apple's virtual key codes, repeat, left and right modifiers, Command as Super, Caps Lock), mouse (buttons, drags, wheel and trackpad scroll, warp, capture, hidden and captured modes) and cursors. Menu key equivalents are AppKit's first: Cmd+Q quits through the menu and every other Command shortcut arrives as a key. Compiled and run at run 44285580324 (Xcode 26.6, SDK 26.5; no error, no warning in four configurations; see `docs/MAC-PORT.md` for each check): text input through `NSTextInputClient` (dead keys, composition, the candidate window), the clipboard (`NSPasteboard`: text, PNG, file URIs, custom types), file drop, the native dialogs (`NSAlert`, `NSOpenPanel`, `NSSavePanel`, `NSWorkspace`), fullscreen and borderless fullscreen (a borderless window the size of the monitor), the Dock icon, opacity, always on top, undecorated windows and the window kinds, the hit test (drag and resize regions), trackpad pinch, rotate and swipe as touch points, and the Vulkan surface (`VK_EXT_metal_surface` over a `CAMetalLayer`, MoltenVK found at run time). Of these the run passed text input, the dialogs (opened and ended by a timer, not answered by a person), the window modes and looks, the hit test, the gestures (made-up events) and a real Vulkan surface (MoltenVK from Homebrew); it failed the clipboard's custom types, the drop of a name with an accent and the level of a popup or tooltip, which were fixed afterwards and not run again. Gamepads: not implemented (a stub). Not verifiable on the CI machine, which has one display of scale 1 and no keyboard, mouse or trackpad of its own: the scale-change event, a scale 2 display, a drag with a real mouse, the pointer held by the captured mode with a real mouse, a trackpad |
+| iOS | none | not supported; only the headless fake backend builds (`-DPLATFORM_USE_FAKE=ON`) |
 
 ## API Overview
 
@@ -100,6 +121,50 @@ app_run(w, frame_callback, user_data);
 window_destroy(w);
 platform_shutdown();
 ```
+
+### Sleeping until something happens (0 % CPU when idle)
+
+`app_run` and a loop of `window_begin_frame` calls run flat out: a window with no vsync spins a core. A program that draws
+only when something changed sleeps in `platform_wait_events` between frames:
+
+```c
+while (!window_should_close(w))
+{
+    platform_wait_events(-1);   // sleeps until an event, a platform_wake, a gamepad, or the timeout (seconds; -1: none)
+    window_begin_frame(w);      // the events the wait woke for are here: the wait takes nothing
+    handle_input(w);
+    if (dirty) draw(w);
+}
+
+// a worker thread, a timer or a signal handler finishes something: set the data, then
+platform_wake();                // any thread, any time; a wake that finds no wait ends the next one at once, once
+```
+
+`platform_wait_events` returns true when something is waiting for the next frame (events, a wake, a gamepad) and false when
+the time ran out, a signal interrupted it (EINTR: look at your flag) or the backend has a deadline of its own that only
+`window_begin_frame` serves (a key held, the repeats the Wayland backend makes itself, a drop whose source never answers):
+call `window_begin_frame` after every return and loop, that is the whole contract. A wait with events already pending
+returns at once. The click that was released in the frame of its press and the tap that turns into a hold count as pending
+(the state that only the next `window_begin_frame` changes). Gamepads wake the wait on Linux (their descriptors are watched);
+on Windows XInput cannot be waited on, so a plugged pad limits the sleep to 8 ms. On the web it returns at once (the browser
+calls the frame); on Android it sleeps in the looper. `platform_wake` costs one `write(2)` and is safe in a signal handler
+once the platform is up.
+
+For programs that draw on demand `app_run_events` is `app_run` with this built in: the frame callback runs when events
+arrived, `platform_wake` was called, the frame asked for another with `app_request_frame()` (an animation), or the time given
+to `app_request_frame_at(time_seconds() + 0.5)` (a blinking caret) has come; the first frame always runs.
+
+```c
+static void frame(PlatformWindow *w, void *user)
+{
+    draw(w, user);
+    if (animating(user))        app_request_frame();                              // again, now
+    else if (caret_blinks(user)) app_request_frame_at(time_seconds() + 0.5);       // or at a deadline
+}
+app_run_events(w, frame, &state);   // idle: the process sleeps in poll(2)
+```
+
+Measured against GLFW and SDL2 in `docs/COMPARACAO_CORE.md` (instructions per wake and wait cycle, wake latency, idle CPU).
 
 ### Input state (polled)
 
@@ -229,6 +294,33 @@ while (poll_event(w, &e)) {
 }
 ```
 
+### Input source: driving a window from the program
+
+```c
+window_set_input_source(w, INPUT_SOURCE_MANUAL);   // the system's keys, text, pointer, touch and drops are dropped
+window_inject_mouse_move(w, 120, 80);              // window coordinates, as in EVENT_MOUSE_MOVE
+window_inject_mouse_button(w, MOUSE_LEFT, true);   // at the pointer, after the move
+window_inject_mouse_button(w, MOUSE_LEFT, false);
+window_inject_key(w, KEY_S, true, KEYMOD_CTRL);    // a shortcut: the key with its modifiers, no text
+window_inject_text(w, "hello");                    // UTF-8, one EVENT_CHAR per codepoint
+window_inject_wheel(w, 0, -1);
+const char *files[] = {"/tmp/a.png", "/tmp/b.png"};
+window_inject_drop(w, files, 2);                   // the paths are copied
+window_set_input_source(w, INPUT_SOURCE_SYSTEM);   // back to the user's own devices
+```
+
+A window has one input source at a time. On `INPUT_SOURCE_SYSTEM` (the default) the `window_inject_*` calls do
+nothing and return `false`; on `INPUT_SOURCE_MANUAL` the system's input events never reach the state or the event
+list, and what the program injects does, by the same path as a real event: `key_pressed`, `mouse_x`, `poll_event`
+and the event hook see no difference. Window events (resize, focus, close, ...) come through in both sources. It
+works the same on every backend, for a script, a test or a tool that clicks for the user.
+
+The calls queue the event and `window_begin_frame` delivers them in order, so the edges of a frame are those of the
+events injected since the last one; `platform_wait_events` returns at once while events are queued. Changing the
+source releases the keys, buttons and fingers the old source held, with their events. A MANUAL window keeps its
+injected keys and buttons when it loses the focus, because the program pressed them and not the user. All of it is for
+the thread that drives the window. `tests/test_input_source.c` has every case.
+
 ### Draw primitives (RENDER_PIXELS mode)
 
 ```c
@@ -255,6 +347,26 @@ framebuffer_alloc(&rt, 320, 200);            // own pixel memory
 framebuffer_load_bmp(&rt, "image.bmp");      // read BMP from disk
 framebuffer_save_bmp(&rt, "out.bmp");        // write BMP to disk
 framebuffer_free(&rt);
+
+Framebuffer spr;
+framebuffer_load_png(&spr, "hero.png");
+int x, y, w, h;
+if (fb_trim_bounds(&spr, 0, &x, &y, &w, &h)) // the box of the visible pixels
+    fb_crop(&spr, &spr, x, y, w, h);         // out == src: replaced in place
+fb_resize(&spr, &spr, spr.width * 4, spr.height * 4, SCALE_NEAREST);
+fb_rotate90(&spr, &spr, 1);                  // a quarter turn clockwise
+fb_flip_h(&spr);
+fb_color_key(&spr, 0xFFFF00FF, 8);           // magenta background out
+fb_fix_alpha_edges(&spr, 0, 0);              // hidden colour = nearest edge: no dark fringe later
+fb_outline(&spr, 0xFF202020, 1, false);      // 1 px dark outline on the transparent side
+fb_gaussian_blur(&spr, &spr, 1.5f);          // sigma in pixels, premultiplied alpha
+framebuffer_save_png(&spr, "hero_big.png");
+uint32_t pal[256];
+size_t ncolours = fb_count_colors(&spr, pal, 256); // distinct colours, first 256 in pal
+Framebuffer nm;
+fb_normal_map(&nm, &spr, 2.0f);              // OpenGL normals from luma x alpha
+framebuffer_free(&nm);
+framebuffer_free(&spr);
 ```
 
 ### Filesystem
@@ -326,10 +438,14 @@ src/
   clipboard.c             clipboard API (text, MIME data, PNG images)
   png.c                   minimal PNG encoder and decoder for the clipboard
   clipboard_mem.h         in-process clipboard store for fake, Android and web
+  web_key_rules.h         what the web backend decides about a key: clipboard command, text or not (no Emscripten in it)
   vulkan.c                Vulkan loader and surface creation (no Vulkan SDK needed)
   vulkan_internal.h       the few Vulkan declarations the backends use
   draw2d.c                software rasterizer over Framebuffer
   image.c                 BMP load/save
+  image_ops.c             crop, resize, flip, rotate90, trim bounds, region copy;
+                          tint, replace/key colour, alpha edges, outline, blurs,
+                          sharpen, emboss, edge, height/normal map, colour count
   os.c                    filesystem and path utilities
   os_backend.h            asset-hook interface for Android/web
 tests/
@@ -348,15 +464,19 @@ tests/
   test_library.c          shared library loading
   test_thread.c           threads, mutex, condition, timeout, detach
   test_dialog.c           zenity/kdialog/xdg-open arguments and answers, with stand-in programs
-  test_clipboard.c        clipboard API and PNG round trip (fake backend)
-  test_clipboard_x11.c    real X11 selections against forked clients, INCR included
+  test_clipboard.c        clipboard API, the primary selection and the PNG round trip (fake backend)
+  test_clipboard_x11.c    real X11 selections (CLIPBOARD and PRIMARY) against forked clients, INCR included
+  test_web_keys.c         the web backend's key rules (clipboard keys, text with Ctrl or Meta) on the host
+  tests/web/              the web clipboard and text keys in a real headless Chrome (run_clip_web.js, shell.html)
   test_multiwindow_x11.c  two windows on one X connection: events reach their own window
   test_vulkan.c           RENDER_VULKAN window, handles, a real VkSurfaceKHR (skips without a driver)
   test_draw2d.c           rasterizer tests (nearest + bilinear blit)
   test_fs.c               filesystem round-trip tests
   test_image.c            BMP read/write round-trip
+  test_image_ops.c        image transforms, colour and filters, pixel by pixel
 examples/
   hello_x11.c             minimal GL example
+  clipboard_web.c         the web backend's paste, copy and cut and its text keys, in a page (tests/web/run_clip_web.js)
   raytrace.c              interactive software ray tracer
   ddemo.c                 DOOM-style ray caster
   galaxy.c                80s space shooter

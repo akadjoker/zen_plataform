@@ -5,6 +5,12 @@ if(EMSCRIPTEN)
     set_target_properties(hello_web PROPERTIES
         SUFFIX ".html"
         LINK_FLAGS "-sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1")
+    # the clipboard and text keys in a page, driven by a browser script: tests/web/run_clip_web.js
+    add_executable(clipboard_web clipboard_web.c)
+    target_link_libraries(clipboard_web PRIVATE platform)
+    set_target_properties(clipboard_web PROPERTIES
+        SUFFIX ".html"
+        LINK_FLAGS "--shell-file ${CMAKE_CURRENT_SOURCE_DIR}/../tests/web/shell.html")
 elseif(ANDROID)
     add_library(hello_android SHARED hello_android.c)
     target_link_libraries(hello_android PRIVATE platform)
@@ -68,6 +74,13 @@ else()
     find_package(OpenGL REQUIRED)
     target_link_libraries(shaders PRIVATE OpenGL::GL)
 
+    # headless: the software rasterizer's timings, no window
+    add_executable(bench_draw2d bench_draw2d.c)
+    target_link_libraries(bench_draw2d PRIVATE platform)
+
+    add_executable(bench_ui_software bench_ui_software.c)
+    target_link_libraries(bench_ui_software PRIVATE zen_ui platform ${MATH_LIB})
+
     add_executable(bench_sprite bench_sprite.c)
     target_link_libraries(bench_sprite PRIVATE zen_2d platform ${MATH_LIB} OpenGL::GL)
 
@@ -79,4 +92,14 @@ else()
 
     add_executable(batchtest batchtest.c)
     target_link_libraries(batchtest PRIVATE zen_2d platform ${MATH_LIB} OpenGL::GL)
+
+    # X11 only: input latency and the cost of a frame's pump, with the server's pointer and keyboard driven by XTest
+    if(PLATFORM_BACKEND_X11)
+        find_library(XTEST_LIB Xtst)
+        find_path(XTEST_INCLUDE X11/extensions/XTest.h)
+        if(XTEST_LIB AND XTEST_INCLUDE)
+            add_executable(bench_input_x11 bench_input_x11.c)
+            target_link_libraries(bench_input_x11 PRIVATE platform ${XTEST_LIB} Threads::Threads)
+        endif()
+    endif()
 endif()

@@ -73,22 +73,29 @@ extern "C"
     } GLProfile;
 
     /* Zero means default: 3.3 core on desktop, ES 3.0 on web and android, no MSAA,
-       no debug. The framebuffer is always RGBA8 with 24-bit depth, 8-bit stencil
-       and double buffering. A request the platform cannot satisfy makes
+       no debug, no alpha channel. The framebuffer has 24-bit depth, 8-bit stencil
+       and double buffering, and RGBA8 where alpha is set (Wayland and Android ask for
+       the channel only then; the other platforms always have it). A request the platform cannot satisfy makes
        window_create fail (see platform_get_error); it is never downgraded.
-       debug is ignored on the web. */
+       debug is ignored on the web.
+
+       macOS has two kinds of context: the core profile (a request of 3.2 or later, up to
+       4.1, gives a 4.1 core context, which is what the hardware has) and the legacy one,
+       which is 2.1 (GL_PROFILE_COMPAT with a version of 2.1 or lower). Compatibility
+       above 2.1, core above 4.1, GL_PROFILE_ES and debug contexts fail there. */
     typedef struct
     {
         GLProfile profile;
         int major, minor;
         int msaa; /* sample count, 0 to disable */
         bool debug;
+        bool alpha; /* an alpha channel in the framebuffer, for a window that blends with the desktop */
     } GLConfig;
 
     typedef struct
     {
         const char *title;
-        int width, height; /* screen coordinates, not pixels */
+        int width, height; /* screen coordinates, not pixels; 0 on the web: the canvas as the page lays it out */
         int x, y;          /* WINDOW_POS_CENTERED / _UNDEFINED, or virtual coord */
         int monitor;       /* index, MONITOR_CURRENT or MONITOR_MOUSE */
         WindowMode mode;
@@ -134,11 +141,15 @@ extern "C"
         EVENT_WINDOW_RESTORE,
         EVENT_WINDOW_ENTER,         /* pointer entered or left the window */
         EVENT_WINDOW_SCALE_CHANGED, /* moved to a monitor with a different scale */
-        EVENT_WINDOW_DROP,          /* paths are valid only during this event; on the web the files are in
-                                       the MEMFS under /drop/<name> (see platform_web_fetch_file) */
+        EVENT_WINDOW_DROP,          /* the paths stay valid until the next drop on the window or its destruction (the
+                                       poll_event that reads the event comes after the message was handled): copy what
+                                       you keep; on the web the files are in the MEMFS under /drop/<name> (see
+                                       platform_web_fetch_file) */
 
-        EVENT_KEY,  /* a physical key changed state */
-        EVENT_CHAR, /* text input, one Unicode codepoint */
+        EVENT_KEY,  /* a physical key changed state; data.key.scancode is the system's own code for the key
+                       (the X keycode, the Win32 scancode, the macOS virtual key code), also for a key that has
+                       no KEY_* (key is then KEY_NULL) */
+        EVENT_CHAR, /* text input, one Unicode codepoint; not for a shortcut (Ctrl or Super held): see "Text and shortcuts" below */
         EVENT_MOUSE_MOVE,
         EVENT_MOUSE_BUTTON,
         EVENT_MOUSE_WHEEL,
@@ -252,12 +263,69 @@ extern "C"
         } data;
     } Event;
 
+    /* ---- Where the input comes from, and driving a window from the program ----
+       A window takes its input (keys, text, pointer, wheel, touch, files dropped on it) from one source at a time:
+         - INPUT_SOURCE_SYSTEM, the default: what the system reports, the user's own keyboard and mouse. The
+           window_inject_* calls do nothing and return false.
+         - INPUT_SOURCE_MANUAL: what the program injects with the window_inject_* calls. The system's input events are
+           dropped in the core, before they reach the polled state or the event list: EVENT_KEY, EVENT_CHAR,
+           EVENT_TEXT_EDIT, EVENT_MOUSE_MOVE, EVENT_MOUSE_BUTTON, EVENT_MOUSE_WHEEL, EVENT_TOUCH, EVENT_WINDOW_DROP and
+           EVENT_WINDOW_ENTER. The events of the window itself (close, resize, move, focus, minimize, maximize, restore,
+           scale, surface, gamepads) arrive in both sources.
+       It is for a program that drives its own window (a script, a test, a tool that clicks and types for the user) the
+       same way on every backend. An injected event goes the way a real one does, so key_down, key_pressed, mouse_x,
+       mouse_button_released, poll_event, an event hook and whatever is built on them cannot tell it apart.
+
+       The window_inject_* calls queue the event; window_begin_frame delivers the queue in order, before the system's
+       events of that frame, so the edges of a frame (key_pressed, mouse_button_released) are those of the events injected
+       since the last one. platform_wait_events returns at once while a window has events queued, and app_run_events runs
+       a frame for them. Like the rest of the window API they are for the thread that drives the window.
+
+       Changing the source lets go of what the source that leaves held: every key and mouse button down is released, a
+       finger cancelled (EVENT_TOUCH) and a composition ended, with the events that say so, delivered by the next
+       window_begin_frame, and what was injected and not delivered yet is dropped. The pointer stays where it was until
+       the new source moves it. Losing the focus lets go of the held keys and buttons in SYSTEM, as always; in MANUAL it
+       does not, because the program pressed them and not the user (EVENT_WINDOW_FOCUS still arrives).
+
+       A call returns false, and queues nothing, when the source is not MANUAL, when an argument cannot be used (a button
+       or key out of range, a codepoint that is not a Unicode scalar value, malformed UTF-8, a wheel step that is not
+       finite, no paths) and when the queue is full (4096 events: run a frame, then go on). Coordinates are the window's
+       screen coordinates, as in EVENT_MOUSE_MOVE, and carry no relative step.
+         - window_inject_mouse_button acts where the pointer is when the event is delivered, after the moves queued
+           before it.
+         - window_inject_key: key is a KEY_* code, mods the KEYMOD_* held, written into the event as given; the scancode
+           is 0. A modifier key changes key_mods as a real one does. A key makes no text, whatever its mods: type with
+           window_inject_char and window_inject_text (see "Text and shortcuts" below).
+         - window_inject_char: one EVENT_CHAR. Also false while window_text_input_stop is in effect, as no text is made then.
+         - window_inject_text: UTF-8, one EVENT_CHAR per codepoint, all or none.
+         - window_inject_drop: EVENT_WINDOW_DROP with count paths. The strings are copied, and live as those of a real drop
+           do: until the next drop delivered on the window or its destruction (two in one frame: the first one's end with
+           the second, so send the files of one drop in one call). */
+    typedef enum
+    {
+        INPUT_SOURCE_SYSTEM,
+        INPUT_SOURCE_MANUAL
+    } InputSource;
+
+    PLATFORM_API void window_set_input_source(PlatformWindow *w, InputSource source);
+    PLATFORM_API InputSource window_get_input_source(PlatformWindow *w);
+    PLATFORM_API bool window_inject_mouse_move(PlatformWindow *w, int x, int y);
+    PLATFORM_API bool window_inject_mouse_button(PlatformWindow *w, int button, bool down);
+    PLATFORM_API bool window_inject_wheel(PlatformWindow *w, float dx, float dy);
+    PLATFORM_API bool window_inject_key(PlatformWindow *w, int key, bool down, int mods);
+    PLATFORM_API bool window_inject_char(PlatformWindow *w, uint32_t codepoint);
+    PLATFORM_API bool window_inject_text(PlatformWindow *w, const char *utf8);
+    PLATFORM_API bool window_inject_drop(PlatformWindow *w, const char *const *paths, int count);
+
     /* ========================================================================== */
     /*  Lifecycle                                                                 */
     /* ========================================================================== */
 
     /* Initialize global platform state. Required before monitor queries or window
-       creation. Returns false if the platform could not be brought up. */
+       creation (window_create returns NULL before it has succeeded, and after
+       platform_shutdown). Returns false if the platform could not be brought up;
+       a call when it is already up does nothing and returns true. platform_shutdown
+       with the platform not up does nothing. */
     PLATFORM_API bool platform_init(void);
     PLATFORM_API void platform_shutdown(void);
 
@@ -299,7 +367,9 @@ extern "C"
 
     typedef void (*LogCallback)(LogLevel level, const char *message, void *user);
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__MINGW32__) && !defined(__clang__)
+#define PLATFORM_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))
+#elif defined(__GNUC__) || defined(__clang__)
 #define PLATFORM_PRINTF(f, a) __attribute__((format(printf, f, a)))
 #else
 #define PLATFORM_PRINTF(f, a)
@@ -315,6 +385,23 @@ extern "C"
 #define log_warn(...) log_message(LOGLEVEL_WARN, __VA_ARGS__)
 #define log_error(...) log_message(LOGLEVEL_ERROR, __VA_ARGS__)
 
+    /* Window handles. A window is valid from window_create until window_destroy or platform_shutdown (which destroys the
+       windows still open); after that its pointer must not be used, as after free.
+       - A NULL window (window_create failed and was not checked) is harmless in every function that takes one: it returns
+         a neutral value and does nothing. Neutral means false, 0, NULL, "" for window_text_composition, zeros through
+         the out pointers (sizes, positions, mouse, touch, gesture vectors); the exceptions are window_should_close
+         (true: a window that does not exist is closed, so a loop on it ends), window_content_scale (1), touch_id and
+         monitor_from_window (-1). The dialogs take the window only as a parent and accept NULL for "no parent". The cost
+         is one predictable branch per call (tests/test_null_handles.c checks every function of this header).
+       - window_destroy on a window already destroyed, or after platform_shutdown, does nothing. In an event hook, a frame
+         callback of app_run, a hit test or a live callback it is deferred: the window closes at once (window_should_close
+         is true, so the loop ends) and is freed when window_begin_frame or app_run returns, whichever it was called
+         from; it can destroy its own window, another one, and create one. platform_shutdown called there waits the same
+         way.
+       - Without the platform (before platform_init succeeds, after platform_shutdown) window_create returns NULL, the
+         monitor, clipboard and cursor functions fail or answer empty (monitor_count 0, clipboard_get ""), and
+         platform_init / platform_shutdown called twice in a row do nothing the second time. Window functions are for
+         the thread that created the window. */
     PLATFORM_API PlatformWindow *window_create(const WindowConfig *cfg);
     PLATFORM_API void window_destroy(PlatformWindow *w);
 
@@ -331,6 +418,77 @@ extern "C"
        Use this instead of a manual loop when targeting every platform. */
     typedef void (*FrameCallback)(PlatformWindow *w, void *user);
     PLATFORM_API void app_run(PlatformWindow *w, FrameCallback frame, void *user);
+
+    /* ---- Sleeping until something happens (an application that is idle uses no CPU) ----
+       app_run and a loop of window_begin_frame calls run flat out (vsync, if the window has it, is all that slows them).
+       A program that draws only when something changed sleeps in platform_wait_events instead:
+
+           while (!window_should_close(w)) {
+               platform_wait_events(-1);       // or a timeout in seconds: a blinking caret, a clock
+               window_begin_frame(w);          // the events the wait woke for are here
+               ... handle input, draw if anything changed ...
+           }
+
+       platform_wait_events(timeout_seconds) returns when the OS has events for the application's windows, when platform_wake
+       is called, when a gamepad has input, or when the timeout has passed (negative: no limit; 0: look and return, a poll).
+       It returns true when something is waiting for the next window_begin_frame (events, a wake, a gamepad) and false when
+       the time ran out. It never consumes an event: window_begin_frame and poll_event see them exactly as if the wait had not
+       been there, so a loop that calls it before every frame loses nothing. Events that are already waiting (in the
+       connection, or read earlier by a call that had to wait for the server) make it return at once, true.
+       It may also return false early, before the timeout and with nothing for the application: a signal arrived (EINTR: the
+       handler's flag can be looked at; not on macOS, where the sleep is AppKit's run loop and no signal interrupts it: a
+       handler that wants the loop to look at its flag calls platform_wake there, which is right everywhere), or the backend has work of its own that only window_begin_frame does and that is due
+       (see below). Call window_begin_frame after every return, true or false, and loop: that is the whole contract.
+       What the wait does not starve (it returns in time for each, so the next window_begin_frame serves it):
+         - a click released in the frame of its press, and a gesture that turns from a tap into a hold or ends (the state
+           that only the next window_begin_frame changes): true at once;
+         - gamepads and joysticks: on Linux their descriptors are watched (true when one has input or a device comes or goes);
+           on Windows XInput and winmm cannot be waited on, so while a pad is plugged in the sleep is at most 8 ms, and with
+           none at most one second (the pad scan);
+         - a key held, with the window focused (X11 only): false after at most 0.1 s, the time the check for a key release
+           the server never sent is due; the keyboard's own auto-repeat arrives as events and needs nothing (Wayland has no
+           server-side repeat: the sleep ends in time for each repeat the library makes itself, false);
+         - a drag-and-drop whose source never sends the files (X11): false when the five seconds it is given are up;
+         - clipboard transfers in progress are served by the events they raise (true), a paste in progress is a call that
+           does not return to the loop; input-method pre-edit and cursor shape changes arrive as events or are done by the
+           call that asks for them; live resize on Windows runs inside the OS and is served by the live callback (the wait is
+           not called then).
+       Not waited on, so documented rather than hidden: an input method that talks over a socket of its own instead of the X
+       connection (rare; the ones in use go through the connection); another thread of the program that reads the X
+       connection itself (a GL or Vulkan driver may take events off it while it waits for its own reply) can leave events in a
+       queue while the socket is quiet: call platform_wake after it, or wait with a timeout. On the web there is nothing to
+       sleep on (the browser calls the frame): it returns true at once. On Android it sleeps in the looper (events, wake).
+       Call it from the thread that drives the windows, not from an event hook, a hit test or a live callback. Before
+       platform_init succeeds or after platform_shutdown it sleeps on the wake alone (true only if woken).
+
+       platform_wake() makes a wait that is blocked return true, or the next one if none is blocked now: a wake that finds no
+       wait stays pending and ends the next wait at once, once (wakes that come before it count as one). It is for the
+       other threads (a worker that finished, a timer, a socket reader: set the data, then wake), and it may be called from any
+       thread at any time, also before platform_init and while another thread shuts the platform down. It is async-signal-safe
+       once the platform has been initialized or waited on (it is a write to a descriptor that exists), so a signal handler
+       can use it. Ten thousand wakes from four threads against a waiting main thread lose none (tests/test_wait.c, run
+       under ThreadSanitizer). Nothing is delivered with the wake: it carries no data, the waker's own queue does. */
+    PLATFORM_API bool platform_wait_events(double timeout_seconds);
+    PLATFORM_API void platform_wake(void);
+
+    /* app_run for programs that draw on demand: the loop sleeps in platform_wait_events and runs the frame callback only when
+       events arrived, platform_wake was called, the frame called app_request_frame (an animation going on), or the time
+       given to app_request_frame_at has come. The first frame always runs. window_begin_frame still runs on every turn, so
+       input state, edges and should_close stay exact; window_swap runs after a frame only. Idle, it uses no CPU: the
+       process sleeps in poll(2). On the web the browser paces the frames and this is app_run.
+
+           static void frame(PlatformWindow *w, void *user) {
+               draw(w);
+               if (animating) app_request_frame();                       // again, now
+               else if (caret_blinks) app_request_frame_at(time_seconds() + 0.5);
+           }
+           ... app_run_events(w, frame, &state);
+
+       app_request_frame and app_request_frame_at are for the thread that runs the loop (from another one, call
+       platform_wake: that makes the next frame run too). Of two deadlines the earlier counts, and a frame run clears them. */
+    PLATFORM_API void app_run_events(PlatformWindow *w, FrameCallback frame, void *user);
+    PLATFORM_API void app_request_frame(void);
+    PLATFORM_API void app_request_frame_at(double seconds); /* on the clock of time_seconds() */
 
     /* Iterate the events collected this frame. Returns false when the queue is
        empty. Does not clear input state, so state queries stay valid in the same
@@ -349,10 +507,11 @@ extern "C"
     PLATFORM_API void window_set_event_hook(PlatformWindow *w, EventHook hook, void *user);
 
     /* While the OS runs a modal loop for the window (Windows: dragging or resizing
-       it, a system menu), call cb about every 16 ms and on each size change, so the
-       application can redraw instead of freezing. Only draw from it (window_swap or
-       window_present_pixels included); do not call window_begin_frame. On the other
-       platforms nothing blocks the application's loop, so it is never called. */
+       it, a system menu; macOS: dragging or resizing it, an open menu), call cb about
+       every 16 ms and on each size change, so the application can redraw instead of
+       freezing. Only draw from it (window_swap or window_present_pixels included); do
+       not call window_begin_frame. On the other platforms nothing blocks the
+       application's loop, so it is never called. */
     PLATFORM_API void window_set_live_callback(PlatformWindow *w, FrameCallback cb, void *user);
 
     PLATFORM_API void window_set_user_ptr(PlatformWindow *w, void *ptr);
@@ -379,15 +538,18 @@ extern "C"
        programs, buffers, textures) with the context of `w` and has no surface to
        draw to, so the thread can compile and link while the window's thread keeps
        drawing. Create and destroy it on the window's thread, before the window is
-       destroyed. NULL where the backend has no shared contexts (only X11 has them
-       so far) or the context cannot be created: the caller then stays on one
-       thread. */
+       destroyed. NULL where the backend has no shared contexts (X11 and macOS have
+       them) or the context cannot be created: the caller then stays on one thread.
+       On macOS what a worker made reaches the window's context after the worker has
+       called glFlush (or glFinish), and the window's own context is for the thread of
+       the window (an NSOpenGLContext is tied to its view, which is the main thread's). */
     typedef struct GLWorker GLWorker;
     PLATFORM_API GLWorker *gl_worker_create(PlatformWindow *w);
     /* Call on the worker thread: true binds the context to it, false releases it
-       before the thread ends. The window's thread must not be inside a platform
-       call meanwhile (have it wait for the worker), as the window system
-       connection is not thread-safe. */
+       before the thread ends. On X11 the connection is locked (XInitThreads), so
+       the window's thread may carry on with its own calls meanwhile, and on macOS the
+       worker's context is a CGL one that has no view and touches nothing of AppKit; a
+       backend that cannot say so would need the window's thread to wait for the worker. */
     PLATFORM_API bool gl_worker_make_current(GLWorker *worker, bool current);
     PLATFORM_API void gl_worker_destroy(GLWorker *worker);
 
@@ -472,30 +634,30 @@ extern "C"
 
     /* Start a thread running fn(user). name (may be NULL) shows in debuggers; Linux
        keeps its first 15 bytes. NULL on failure (platform_get_error()). */
-    PLATFORM_API PlatformThread *thread_create(ThreadFunc fn, void *user, const char *name);
+    PLATFORM_API PlatformThread *create_thread(ThreadFunc fn, void *user, const char *name);
     /* Wait for the thread to end and return fn's result. Frees the handle. */
-    PLATFORM_API int thread_join(PlatformThread *t);
+    PLATFORM_API int join_thread(PlatformThread *t);
     /* Let the thread run to completion on its own. The handle is gone after this. */
-    PLATFORM_API void thread_detach(PlatformThread *t);
-    PLATFORM_API uint64_t thread_current_id(void);
+    PLATFORM_API void detach_thread(PlatformThread *t);
+    PLATFORM_API uint64_t current_thread_id(void);
 
     /* A mutex may be locked again by the thread that holds it, once per unlock.
        Do not wait on a condition while holding it more than once. */
-    PLATFORM_API PlatformMutex *mutex_create(void);
-    PLATFORM_API void mutex_destroy(PlatformMutex *m);
-    PLATFORM_API void mutex_lock(PlatformMutex *m);
-    PLATFORM_API bool mutex_try_lock(PlatformMutex *m); /* true if it got the lock */
-    PLATFORM_API void mutex_unlock(PlatformMutex *m);
+    PLATFORM_API PlatformMutex *create_mutex(void);
+    PLATFORM_API void destroy_mutex(PlatformMutex *m);
+    PLATFORM_API void lock_mutex(PlatformMutex *m);
+    PLATFORM_API bool try_lock_mutex(PlatformMutex *m); /* true if it got the lock */
+    PLATFORM_API void unlock_mutex(PlatformMutex *m);
 
-    /* cond_wait releases the mutex and sleeps until signalled, then takes the
+    /* wait_cond releases the mutex and sleeps until signalled, then takes the
        mutex again; it may wake spuriously, so wait in a loop on your condition. */
-    PLATFORM_API PlatformCond *cond_create(void);
-    PLATFORM_API void cond_destroy(PlatformCond *c);
-    PLATFORM_API void cond_signal(PlatformCond *c);
-    PLATFORM_API void cond_broadcast(PlatformCond *c);
-    PLATFORM_API void cond_wait(PlatformCond *c, PlatformMutex *m);
+    PLATFORM_API PlatformCond *create_cond(void);
+    PLATFORM_API void destroy_cond(PlatformCond *c);
+    PLATFORM_API void signal_cond(PlatformCond *c);
+    PLATFORM_API void broadcast_cond(PlatformCond *c);
+    PLATFORM_API void wait_cond(PlatformCond *c, PlatformMutex *m);
     /* false when the time ran out, true when it was signalled (or woke early). */
-    PLATFORM_API bool cond_wait_timeout(PlatformCond *c, PlatformMutex *m, uint32_t milliseconds);
+    PLATFORM_API bool wait_cond_timeout(PlatformCond *c, PlatformMutex *m, uint32_t milliseconds);
 
     PLATFORM_API int cpu_count(void); /* logical processors, at least 1 */
 
@@ -510,10 +672,49 @@ extern "C"
        to call from several threads. */
     PLATFORM_API int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console);
     PLATFORM_API bool process_is_running(int64_t id);
-    /* -1 while the process runs or when the id is unknown. */
+    /* -1 while the process runs or when the id is unknown. An id that no process id can be (0, negative, wider than the
+       system's 32 bits) is unknown to every function here, and no process is touched. */
     PLATFORM_API int process_exit_code(int64_t id);
-    /* Ends the process and reaps it. */
+    /* Ends the process and reaps it. An id that process_spawn did not hand out, or whose record is among
+       those the table has forgotten, is refused: the number may belong to some other process by now. A child that
+       ended is waited for by the next call into these functions, so it does not stay a zombie. */
     PLATFORM_API bool process_kill(int64_t id);
+    /* Ends the process and what it started, and reaps it; a second call, or one on a process that ended, succeeds.
+       POSIX: SIGKILL to the process group process_spawn made (the process id is its id), so a grandchild that outlived
+       the leader is reached too, also after the leader ended and was waited for (the system does not give the number out
+       again while a group with it has a member). A child that left the group (setsid, setpgid) is out of reach. Once
+       the last member is gone the call does nothing and succeeds: the number may be some other process's group by then,
+       and the library does not signal it. (Between two calls into these functions the last member can go and the
+       system give the number to a stranger's group; the next call into them is what notices.)
+       Windows: the job the process was assigned to, which holds every descendant (none can leave it: the job does not
+       allow breakaway), those that outlive it included; where the process could not be put in a job (it was in one that
+       does not nest, before Windows 8) only the process is ended. The same rules for unknown ids as process_kill. */
+    PLATFORM_API bool process_kill_tree(int64_t id);
+
+    /* ========================================================================== */
+    /*  Crash report                                                              */
+    /* ========================================================================== */
+
+    /* Called from inside the signal handler, with the report file open as fd: add to the
+       report with crash_write. Only functions that are safe in a signal handler may be used
+       here (write, ...): no malloc, no printf, no locks. */
+    typedef void (*CrashCallback)(int fd, void *user);
+
+    /* Makes the program write a text report to `path` when it dies from SIGSEGV, SIGBUS,
+       SIGFPE, SIGILL or SIGABRT (POSIX), and then die as it would have: core dump, exit status
+       and debugger are as without it. The report is `header` (text of the program's own, up to
+       1023 bytes: its version, when it started), the signal and the address that faulted, what
+       `extra` writes (may be NULL), and a backtrace of the crashing thread where the C library
+       has one. The folder of `path` has to exist. path and header are copied; a second call
+       replaces the first. The handlers run on a stack of their own for the thread that calls
+       this and for every thread create_thread starts after it, so a stack overflow there is
+       reported too (a thread made some other way has none: sigaltstack is per thread).
+       Returns false, and does nothing, where this is not supported (Windows, the web). */
+    PLATFORM_API bool crash_handler_install(const char *path, const char *header, CrashCallback extra, void *user);
+    /* Puts the handlers that were there before back. */
+    PLATFORM_API void crash_handler_remove(void);
+    /* Writes text to fd (looping over partial writes), for CrashCallback: safe in a signal handler. */
+    PLATFORM_API void crash_write(int fd, const char *text);
 
     /* ========================================================================== */
     /*  Native handles                                                            */
@@ -530,8 +731,11 @@ extern "C"
          X11              Display*             Window             GLXContext
          Wayland          wl_display*          wl_surface*        EGLContext
          Win32            HINSTANCE            HWND               HGLRC
+         macOS            NULL                 NSWindow*          NSOpenGLContext*
          Android          EGLDisplay           ANativeWindow*     EGLContext
          Web, fake        NULL                 NULL               NULL
+
+       On macOS the NSWindow's view is [window contentView].
 
        On Android the window comes and goes with the activity: it is NULL between
        EVENT_WINDOW_SURFACE_LOST and EVENT_WINDOW_SURFACE_READY, so ask again after
@@ -615,7 +819,8 @@ extern "C"
     typedef enum
     {
         BLEND_NONE, /* overwrite */
-        BLEND_ALPHA /* source-over onto an opaque destination */
+        BLEND_ALPHA /* source-over, straight alpha: an opaque destination stays opaque, a transparent one takes the
+                       source as it is, a translucent one gets alpha sa + da*(1-sa) */
     } BlendMode;
 
     typedef enum
@@ -660,6 +865,74 @@ extern "C"
 
     PLATFORM_API bool framebuffer_load_bmp(Framebuffer *fb, const char *path); /* 24/32-bit BI_RGB */
     PLATFORM_API bool framebuffer_save_bmp(const Framebuffer *fb, const char *path);
+
+    /* PNG: load any bit depth or colour type (up to 8192 x 8192) into 0xAARRGGBB, save
+       as RGBA8 compressed (per-line filters + deflate). On failure fb is left as it was.
+       framebuffer_load_image takes a PNG or a BMP, chosen by the bytes of the file, not
+       by its name. framebuffer_encode_png returns a malloc'd PNG (free with free). */
+    PLATFORM_API bool framebuffer_load_png(Framebuffer *fb, const char *path);
+    PLATFORM_API bool framebuffer_save_png(const Framebuffer *fb, const char *path);
+    PLATFORM_API bool framebuffer_load_image(Framebuffer *fb, const char *path);
+    PLATFORM_API uint8_t *framebuffer_encode_png(const Framebuffer *fb, size_t *out_size);
+    PLATFORM_API bool framebuffer_decode_png(Framebuffer *fb, const void *data, size_t size);
+
+    /* Image transforms over a whole Framebuffer (the scissor of draw_set_clip plays no part). The ones with `out`
+       allocate a new packed framebuffer there (free it with framebuffer_free); out may be src itself, and then src's
+       old pixels are released, so do that only with an owned framebuffer. On failure out is left as it was. */
+
+    /* The part of the rectangle inside src; false when nothing of it is. */
+    PLATFORM_API bool fb_crop(Framebuffer *out, const Framebuffer *src, int x, int y, int w, int h);
+    /* Exactly w x h: the rectangle may reach past src, and what lies outside it is `fill` (0 = transparent). */
+    PLATFORM_API bool fb_crop_extended(Framebuffer *out, const Framebuffer *src, int x, int y, int w, int h,
+                                       uint32_t fill);
+    /* SCALE_NEAREST copies texels (pixel art); SCALE_BILINEAR mixes in premultiplied alpha, so a transparent
+       pixel's hidden colour does not bleed into its neighbours. */
+    PLATFORM_API bool fb_resize(Framebuffer *out, const Framebuffer *src, int width, int height, ScaleMode scale);
+    /* Quarter turns clockwise (negative: counter-clockwise); 1 or 3 swaps width and height. */
+    PLATFORM_API bool fb_rotate90(Framebuffer *out, const Framebuffer *src, int turns);
+    PLATFORM_API void fb_flip_h(Framebuffer *fb); /* in place, mirror left-right */
+    PLATFORM_API void fb_flip_v(Framebuffer *fb); /* in place, mirror top-bottom */
+    /* The smallest rectangle holding every pixel whose alpha is above alpha_threshold; false when there is none.
+       Any of the out pointers may be NULL. */
+    PLATFORM_API bool fb_trim_bounds(const Framebuffer *fb, uint8_t alpha_threshold, int *x, int *y, int *w, int *h);
+    /* Overwrite (no blending, no scaling) dst at dx,dy with the src rectangle, clipped to both. dst and src may be
+       the same framebuffer, the rectangles overlapping. */
+    PLATFORM_API void fb_copy_region(Framebuffer *dst, const Framebuffer *src, int sx, int sy, int sw, int sh, int dx,
+                                     int dy);
+
+    /* Colour, in place. A tolerance is the largest difference allowed in any one channel (0 = exact). */
+    /* Multiply every channel by color's (0xFFFFFFFF changes nothing; its alpha fades the image). */
+    PLATFORM_API void fb_tint(Framebuffer *fb, uint32_t color);
+    /* Pixels within tolerance of `from` (alpha compared too) become `to`; returns how many. */
+    PLATFORM_API size_t fb_replace_color(Framebuffer *fb, uint32_t from, uint32_t to, uint8_t tolerance);
+    /* Visible pixels whose RGB is within tolerance of key's become transparent (their RGB is kept); returns how
+       many. */
+    PLATFORM_API size_t fb_color_key(Framebuffer *fb, uint32_t key, uint8_t tolerance);
+    /* Give the pixels with alpha <= alpha_threshold the RGB of the nearest pixel above it, within radius (radius <= 0:
+       spread over the whole image). Alpha is not touched: it stops dark fringes when the image is later filtered
+       or scaled. False only when memory runs out. */
+    PLATFORM_API bool fb_fix_alpha_edges(Framebuffer *fb, uint8_t alpha_threshold, int radius);
+    /* Paint `color` on the transparent (alpha 0) pixels up to `thickness` steps from a visible one, stepping to the 4
+       side neighbours, or the 8 with diagonals. The image does not grow: pad it first with fb_crop_extended. */
+    PLATFORM_API bool fb_outline(Framebuffer *fb, uint32_t color, int thickness, bool diagonals);
+
+    /* Filters into `out` (out may be src). Past an edge the edge pixel repeats. Blurs mix in premultiplied alpha. */
+    PLATFORM_API bool fb_blur(Framebuffer *out, const Framebuffer *src, int radius); /* box of 2*radius + 1 */
+    /* sigma is the standard deviation in pixels (Pillow's GaussianBlur radius); the kernel reaches 3 sigma. */
+    PLATFORM_API bool fb_gaussian_blur(Framebuffer *out, const Framebuffer *src, float sigma);
+    /* 3x3 kernels on the colour; alpha is kept. Pixels hidden under alpha 0 count: fb_fix_alpha_edges first. */
+    PLATFORM_API bool fb_sharpen(Framebuffer *out, const Framebuffer *src);
+    PLATFORM_API bool fb_emboss(Framebuffer *out, const Framebuffer *src);
+    /* Height = luma (Rec. 601) times alpha, as opaque grey: transparent is the ground. */
+    PLATFORM_API bool fb_heightmap(Framebuffer *out, const Framebuffer *src);
+    /* Sobel magnitude of that height, opaque grey. */
+    PLATFORM_API bool fb_edge(Framebuffer *out, const Framebuffer *src);
+    /* Tangent-space normals from that height, OpenGL convention (green up; flat = 0xFF8080FF). For DirectX
+       invert green. */
+    PLATFORM_API bool fb_normal_map(Framebuffer *out, const Framebuffer *src, float strength);
+    /* How many distinct colours (all of alpha 0 count as one, 0); the first `max` of them, in order of first sight
+       (rows top to bottom), go to colors when it is not NULL. 0 only when memory runs out. */
+    PLATFORM_API size_t fb_count_colors(const Framebuffer *fb, uint32_t *colors, size_t max);
 
     /* ========================================================================== */
     /*  Geometry                                                                  */
@@ -753,11 +1026,33 @@ extern "C"
     /* Next key from this frame's press queue, in order. 0 when empty. */
     PLATFORM_API int key_get_pressed(PlatformWindow *w);
     /* KEYMOD_* mask of the modifier keys held now, plus the Caps Lock and Num Lock
-       states (on the web, where the browser does not say, the locks read as off). */
+       states (on the web, where the browser does not say, the locks read as off; a Mac
+       has no Num Lock). On macOS the Command keys are the Super keys (KEY_LEFT_SUPER,
+       KEY_RIGHT_SUPER, KEYMOD_SUPER), Option is Alt, and the keys a Mac does not have
+       are the ones in their place: Help for Insert, Clear for Num Lock, F13 to F15 for
+       Print Screen, Scroll Lock and Pause. */
     PLATFORM_API int key_mods(PlatformWindow *w);
     /* Next codepoint from the text-input queue. 0 when empty. Independent of the
        key queue, so it carries layout and composed input correctly. */
     PLATFORM_API uint32_t char_get_pressed(PlatformWindow *w);
+
+    /* Text and shortcuts. EVENT_CHAR is what the user typed, and a shortcut is not typing: a key pressed while Ctrl or Super
+       (Meta: the Windows or the Command key) is held gives its EVENT_KEY, with the modifier in mods, and no EVENT_CHAR. Ctrl+A in a
+       text field selects, it does not type an "a"; Ctrl+1, Ctrl+minus, Ctrl+space and Super+a type nothing either. It is the same
+       on X11, Wayland, Windows, the web and the fake backend of the tests (Android makes no text from keys yet). Shift and Alt do not
+       change it: Shift+a is an "A", and Alt+a is an "a" where the platform makes text of it (Windows sends Alt+letter as a system
+       key, which makes none). What still types, whatever the modifiers of the key that finished it:
+         - AltGr: what a layout puts on its AltGr level is text. X11 and Wayland keep AltGr apart from Ctrl; Windows and the
+           browsers report it as Ctrl and Alt together, and there a character that comes with that pair is text (the web
+           asks the browser: getModifierState("AltGraph"); a Ctrl+Alt that is not AltGr is a shortcut).
+         - dead keys and Compose sequences: the character they compose is text. A shortcut in the middle of one is not part
+           of it: on Wayland it cancels the sequence (Ctrl+a after a dead acute is a Ctrl+a, not an a-acute); on X11 the input
+           method decides.
+         - what an input method commits (EVENT_TEXT_EDIT ends and the text arrives as EVENT_CHAR): X11 and Windows. The web
+           has no input method (a canvas is not an editable element) and the Wayland backend has no text-input protocol yet.
+       The clipboard shortcuts of the old desktops arrive as the key with its modifier, and make no text: Shift+Insert (paste),
+       Ctrl+Insert (copy) and Shift+Delete (cut) are KEY_INSERT and KEY_DELETE with KEYMOD_SHIFT or KEYMOD_CTRL in mods, on every
+       platform, to be bound next to Ctrl+V, Ctrl+C and Ctrl+X. */
 
     /* Text input and input methods. On by default: typed characters arrive as
        EVENT_CHAR and an input method may compose first (EVENT_TEXT_EDIT). A game that
@@ -787,7 +1082,9 @@ extern "C"
     PLATFORM_API int mouse_y(PlatformWindow *w);
     PLATFORM_API void mouse_position(PlatformWindow *w, int *x, int *y);
     PLATFORM_API void mouse_delta(PlatformWindow *w, int *dx, int *dy); /* vs previous frame */
-    PLATFORM_API float mouse_wheel(PlatformWindow *w);                  /* vertical, this frame */
+    PLATFORM_API float mouse_wheel(PlatformWindow *w);                  /* vertical, this frame; a wheel notch is 1.0, up is positive.
+                                                                           On macOS a trackpad's scroll counts as ten points a notch and
+                                                                           the system's natural scrolling is already in it */
     PLATFORM_API void mouse_wheel_v(PlatformWindow *w, float *x, float *y);
 
     PLATFORM_API void mouse_set_position(PlatformWindow *w, int x, int y);
@@ -795,7 +1092,9 @@ extern "C"
 
     /* A cursor from an image: 0xAARRGGBB pixels, width and height from 1 to 256, the
        hot spot (the pixel that points) inside it. NULL on failure (X11 needs
-       libXcursor at run time; not supported on Android and the web). The pixels are
+       libXcursor at run time; not supported on Android and the web). The image is
+       shown pixel for pixel, so on macOS a scale 2 display shows it half its size in
+       points. The pixels are
        copied. mouse_set_cursor_image(w, NULL) goes back to the shape chosen with
        mouse_set_cursor. A cursor may be shared by windows; destroy it after they
        stop using it. */
@@ -806,7 +1105,10 @@ extern "C"
     PLATFORM_API void mouse_set_mode(PlatformWindow *w, int mode); /* MOUSE_MODE_* */
     /* Keep receiving mouse motion and buttons while the pointer is outside the window,
        as when dragging out of it (SDL_CaptureMouse). Turn it off when the drag ends.
-       Returns whether the capture is in effect; another program may hold a grab. */
+       Returns whether the capture is in effect; another program may hold a grab. On
+       macOS a drag is followed out of the window by the system anyway, and the capture
+       adds the pointer that moves outside the application with no button down (the
+       clicks outside also go to the application they are over). */
     PLATFORM_API bool mouse_capture(PlatformWindow *w, bool on);
 
     /* ========================================================================== */
@@ -955,7 +1257,9 @@ extern "C"
     /*  Time                                                                      */
     /* ========================================================================== */
 
-    PLATFORM_API double time_seconds(void); /* since platform_init */
+    /* Monotonic, from zero at the first platform_init of the process, or at the first read of the clock if that came earlier
+       (it never jumps back: not at platform_init, not after a platform_shutdown and another init). */
+    PLATFORM_API double time_seconds(void);
     PLATFORM_API uint64_t time_nanos(void);
     PLATFORM_API void time_sleep(uint32_t milliseconds);
 
@@ -982,7 +1286,25 @@ extern "C"
        text are not supported on Android and the web, where the data stays inside the
        app. The platform keeps its own copy of what you set. Reading blocks while
        another application answers (X11 waits up to one second per step); the owner
-       must keep running its event loop for others to be able to paste. */
+       must keep running its event loop for others to be able to paste.
+
+       The web: a page cannot read the clipboard at will, and the asynchronous API (navigator.clipboard) is not there on a page
+       opened over plain http. clipboard_get returns what the program put there, or the text the browser handed the page in a
+       paste event. Ctrl or Meta with V, C, X, and Shift+Insert, Ctrl+Insert, Shift+Delete are not swallowed by the page, so the
+       browser fires its paste, copy and cut events:
+         - paste (a key, or the browser's menu): the text becomes the clipboard content, and then the paste key reaches the
+           program (for a paste from the menu, which has no key, a Ctrl+V, Meta+V on a Mac), so clipboard_get in the handling of
+           the key returns what was pasted. A paste that holds no text (an image, files) leaves the content as it was.
+         - copy and cut: the program's frame runs once, inside the browser's event, right after the key is queued (the program
+           has not seen the key before this): what it sets with clipboard_set in answer goes to the browser's clipboard in that
+           very event, and a program that sets nothing (nothing selected) leaves the browser's clipboard alone.
+         - clipboard_set at any other time (a Copy button): navigator.clipboard when the page has it, else a hidden textarea
+           and document.execCommand("copy"); a browser that refuses outside of a gesture gets the text again at the next
+           mouse, touch or key event of the page.
+       A field of the page itself (an <input>) keeps its own paste, copy and cut. A build with the program on a worker
+       (PROXY_TO_PTHREAD) cannot run its frame inside the event: a copy or cut gets the text the program had set already, and
+       otherwise the text set a frame later is written through navigator.clipboard (such a build needs a secure context, where
+       it exists). */
 #define CLIPBOARD_TEXT "text/plain"
 #define CLIPBOARD_PNG "image/png"
 #define CLIPBOARD_URIS "text/uri-list"
@@ -1009,6 +1331,37 @@ extern "C"
        source offers are not read. */
     PLATFORM_API bool clipboard_set_image(const Framebuffer *fb);
     PLATFORM_API bool clipboard_get_image(Framebuffer *out);
+
+    /* The primary selection: the text that is selected in a program, which a click of the middle mouse button pastes into
+       another one. It is a second place for text, independent of the clipboard: it changes when the user selects, not when
+       they copy, and setting one does not touch the other. Only X11 and Wayland have it; on Windows, Android and the web
+       there is no such thing (the middle button pastes nothing), and the fake backend of the tests has a second in-memory
+       buffer.
+
+       clipboard_has_primary_support: true when there is a primary selection to set and get: X11 always, Wayland when the
+       compositor offers zwp_primary_selection_device_manager_v1 and there is a seat (GNOME, KDE and wlroots do), the fake
+       backend. False before platform_init.
+
+       clipboard_set_primary(utf8): this program offers the UTF-8 text as the primary selection (the platform keeps its
+       own copy, as clipboard_set does) and becomes its owner, which makes the program that owned it before lose it. NULL or
+       "" gives the selection up: ownership is released if this program has it, and a selection another program owns is
+       left alone (an empty selection is not one). Returns true when the selection was taken or given up. Returns false,
+       and sets no error, where there is no primary selection; false with platform_get_error() when it could not be set
+       (out of memory, no ownership on X11; on Wayland the compositor accepts a selection only from the window that has
+       the keyboard focus, on the strength of its last key or button press: call it while the window is focused, from the
+       handling of the mouse button or key that made the selection). The text is served while the program runs its event loop
+       (window_begin_frame), as the clipboard is, and it is gone when the program ends: nothing keeps the primary
+       selection after its owner.
+
+       clipboard_get_primary: the text of the primary selection, ours or another program's; "" when nobody owns it, it holds no
+       text, a read failed, or there is none on this platform: it never returns NULL. The string belongs to the platform and
+       is valid until the next clipboard_get_primary. Reading from another program blocks as clipboard_get does and has the same
+       protections: one second per step on X11, a deadline for the whole of a transfer by INCR, a limit on the size, an owner that
+       did not answer is not asked again for a while. A click of the middle button is the moment to read it (EVENT_MOUSE_BUTTON,
+       MOUSE_MIDDLE), not every frame. */
+    PLATFORM_API bool clipboard_has_primary_support(void);
+    PLATFORM_API bool clipboard_set_primary(const char *utf8);
+    PLATFORM_API const char *clipboard_get_primary(void);
 
     /* ========================================================================== */
     /*  OS / filesystem                                                           */
@@ -1048,6 +1401,10 @@ extern "C"
     /* Whole-stream loads are NUL-terminated (size excludes it); free with fs_free. */
     PLATFORM_API void *io_load(IoStream *s, size_t *out_size, bool close);
     PLATFORM_API void *io_load_file(const char *path, size_t *out_size);
+    /* Writes a temporary file of its own beside the target, syncs it and renames it over the target, so a crash
+       leaves the old file or the new one, and saves of one path from several threads or programs do not step on
+       each other. An existing file keeps its permissions, and a symbolic link at path is followed: the file it
+       leads to is the one replaced (POSIX; on Windows a link is replaced). */
     PLATFORM_API bool io_save_file(const char *path, const void *data, size_t size);
 
     PLATFORM_API uint8_t *asset_read(const char *path, size_t *out_size);
@@ -1113,6 +1470,11 @@ extern "C"
     PLATFORM_API bool fs_get_base_path(char *out, size_t cap);
     PLATFORM_API bool fs_get_pref_path(char *out, size_t cap, const char *org, const char *app);
     PLATFORM_API bool fs_get_temp_path(char *out, size_t cap);
+
+    /* Full path of the running executable, '/' separators. */
+    PLATFORM_API bool fs_get_executable_path(char *out, size_t cap);
+    /* Gives a file the execute permission where the OS has one; a no-op elsewhere. */
+    PLATFORM_API bool fs_make_executable(const char *path);
 
     /* Directories, raylib-style cursor over the process cwd. The dir_* string
        getters return a pointer to internal storage, valid until the next call. */

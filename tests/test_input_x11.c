@@ -365,6 +365,50 @@ static void drain(PlatformWindow *w)
     }
 }
 
+/* What a frame costs the server. An idle frame sends no request at all. A key held down is the case that used to cost
+   two round trips (XQueryKeymap and XkbGetState, to find a release that was lost) every frame, and the program waited
+   for the server's answer to both each time; the check for a lost release now runs a few times a second, which is as
+   quick as it ever found one (it waits 0.3 s before it believes the server). The number of requests the window's own
+   connection sent is the count: XNextRequest. */
+static void test_requests_per_frame(PlatformWindow *w)
+{
+    Display *wd = window_native_handle(w, NATIVE_DISPLAY);
+    KeyCode a = XKeysymToKeycode(g_dpy, XK_a);
+    XAutoRepeatOff(g_dpy); /* a repeat is an event, and a frame with an event waiting does not ask the server anything */
+    XSync(g_dpy, False);
+    drain(w);
+
+    unsigned long before = XNextRequest(wd);
+    for (int i = 0; i < 20; i++)
+    {
+        window_begin_frame(w);
+        time_sleep(4);
+    }
+    CHECK(XNextRequest(wd) == before); /* an idle frame sends nothing */
+
+    fake_key(g_dpy, a, true);
+    CHECK(wait_pressed(w, KEY_A));
+    drain(w);
+    double t0 = time_seconds();
+    before = XNextRequest(wd);
+    for (int i = 0; i < 40; i++)
+    {
+        window_begin_frame(w);
+        time_sleep(12);
+    }
+    double elapsed = time_seconds() - t0;
+    unsigned long used = XNextRequest(wd) - before;
+    /* two requests each time the check runs, which is once in 0.1 s at most (and once in a frame at most) */
+    double allowed = 2.0 * (elapsed / 0.1 + 2.0);
+    printf("  a key held for %.2f s, 40 frames: %lu requests (at most %.0f)\n", elapsed, used, allowed);
+    CHECK((double)used <= allowed);
+    CHECK(key_down(w, KEY_A));
+    fake_key(g_dpy, a, false);
+    CHECK(wait_released(w, KEY_A));
+    XAutoRepeatOn(g_dpy);
+    XSync(g_dpy, False);
+}
+
 static void test_same_frame(PlatformWindow *w)
 {
     static const KeySym keys[] = {XK_a, XK_s, XK_d, XK_Up, XK_Left, XK_space, XK_Shift_L, XK_Return};
@@ -436,6 +480,62 @@ static void test_text_once(PlatformWindow *w)
     CHECK(strcmp(text, "hi oo") == 0);
     CHECK(presses == 5);
     CHECK(releases == 5);
+}
+
+/* Typing into a program that sleeps in platform_wait_events between frames (an editor that draws only when something
+   changed). The input method answers a key with a message that comes while the program sleeps; the wait hands that
+   message to the method and the key it puts back must stay in the queue for the pump. J15: the wait took the key off the
+   queue in the message's place, so under ibus half the keys typed nothing and messages were handled twice. */
+static void test_text_while_waiting(PlatformWindow *w)
+{
+    static const KeySym word[] = {XK_d, XK_f, XK_g, XK_h, XK_j, XK_k, XK_a, XK_s, XK_d, XK_f,
+                                  XK_q, XK_w, XK_e, XK_r, XK_t, XK_y, XK_u, XK_i, XK_o, XK_p};
+    static const char want[] = "dfghjkasdfqwertyuiop";
+    if (!XSupportsLocale())
+    {
+        printf("SKIP text while waiting: Xlib does not support the locale\n");
+        return;
+    }
+    window_text_input_start(w);
+    drain(w);
+    char text[64] = "";
+    int len = 0, presses = 0, releases = 0;
+    Event ev;
+    for (size_t k = 0; k < sizeof word / sizeof word[0]; k++)
+    {
+        KeyCode code = XKeysymToKeycode(g_dpy, word[k]);
+        XTestFakeKeyEvent(g_dpy, code, True, 0);
+        XSync(g_dpy, False);
+        for (int i = 0; i < 2; i++)
+        {
+            double t0 = time_seconds();
+            while (time_seconds() - t0 < 0.06)
+            {
+                platform_wait_events(0.06);
+                window_begin_frame(w);
+                while (poll_event(w, &ev))
+                {
+                    if (ev.type == EVENT_CHAR && len < 63)
+                        text[len++] = (char)ev.data.codepoint;
+                    if (ev.type == EVENT_KEY && ev.data.key.down && !ev.data.key.repeat)
+                        presses++;
+                    else if (ev.type == EVENT_KEY && !ev.data.key.down)
+                        releases++;
+                }
+            }
+            if (i == 0)
+            {
+                XTestFakeKeyEvent(g_dpy, code, False, 0);
+                XSync(g_dpy, False);
+            }
+        }
+    }
+    text[len] = '\0';
+    if (strcmp(text, want) != 0)
+        printf("  typed \"%s\" one key at a time, sleeping in platform_wait_events, got \"%s\"\n", want, text);
+    CHECK(strcmp(text, want) == 0);
+    CHECK(presses == (int)(sizeof word / sizeof word[0]));
+    CHECK(releases == (int)(sizeof word / sizeof word[0]));
 }
 
 static void test_grab_keeps_keys(PlatformWindow *w)
@@ -539,6 +639,290 @@ static void test_dead_key(PlatformWindow *w)
     XSync(g_dpy, False);
     drain(w);
 }
+
+/* The keys that make `ks` on the keyboard now loaded: the keycode, and the modifiers (Shift, AltGr) that bring the level
+   it sits on. Returns false when no key makes it. */
+static bool keys_for(KeySym ks, KeyCode *code, KeyCode mods[2], int *nmods)
+{
+    int min, max;
+    XDisplayKeycodes(g_dpy, &min, &max);
+    for (int kc = min; kc <= max; kc++)
+        for (int level = 0; level < 4; level++)
+            if (XkbKeycodeToKeysym(g_dpy, (KeyCode)kc, 0, level) == ks)
+            {
+                *code = (KeyCode)kc;
+                *nmods = 0;
+                if (level & 1)
+                    mods[(*nmods)++] = XKeysymToKeycode(g_dpy, XK_Shift_L);
+                if (level & 2)
+                    mods[(*nmods)++] = XKeysymToKeycode(g_dpy, XK_ISO_Level3_Shift);
+                return true;
+            }
+    return false;
+}
+
+static bool type_keysym(KeySym ks)
+{
+    KeyCode code, mods[2];
+    int n;
+    if (!keys_for(ks, &code, mods, &n))
+        return false;
+    for (int i = 0; i < n; i++)
+        XTestFakeKeyEvent(g_dpy, mods[i], True, 0);
+    XTestFakeKeyEvent(g_dpy, code, True, 0);
+    XTestFakeKeyEvent(g_dpy, code, False, 0);
+    for (int i = n - 1; i >= 0; i--)
+        XTestFakeKeyEvent(g_dpy, mods[i], False, 0);
+    return true;
+}
+
+/* The owner types Portuguese: the accents of the Portuguese keyboard (dead tilde, acute, grave and circumflex followed by
+   a letter, and the cedilla key) come out as one character each, once, in the order they were typed, and no key event
+   is made for the character they compose. */
+static void test_portuguese_text(PlatformWindow *w)
+{
+    const char *codeset = nl_langinfo(CODESET);
+    if (!XSupportsLocale() || strcmp(codeset, "UTF-8") != 0)
+    {
+        printf("SKIP portuguese: the locale is not UTF-8 (%s)\n", codeset);
+        return;
+    }
+    if (!getenv("ZP_PRIVATE_X")) /* set by tools/xvfb_run.sh: setxkbmap changes the layout of the whole server */
+    {
+        printf("SKIP portuguese: not on a private X server (run through tools/xvfb_run.sh)\n");
+        return;
+    }
+    if (system("setxkbmap pt 2> /dev/null") != 0)
+    {
+        printf("SKIP portuguese: setxkbmap pt did not work\n");
+        return;
+    }
+    XSync(g_dpy, False);
+    drain(w);
+    static const struct
+    {
+        KeySym keys[2];
+        uint32_t result;
+    } typed[] = {
+        {{XK_a, 0}, 'a'},
+        {{XK_dead_tilde, XK_a}, 0xE3},      /* ã */
+        {{XK_dead_acute, XK_e}, 0xE9},      /* é */
+        {{XK_dead_grave, XK_a}, 0xE0},      /* à */
+        {{XK_dead_circumflex, XK_e}, 0xEA}, /* ê */
+        {{XK_ccedilla, 0}, 0xE7},           /* ç */
+        {{XK_dead_tilde, XK_o}, 0xF5},      /* õ */
+        {{XK_dead_diaeresis, XK_u}, 0xFC},  /* ü */
+        {{XK_dead_acute, XK_A}, 0xC1},      /* Á */
+        {{XK_o, 0}, 'o'},
+    };
+    uint32_t want[16];
+    int nwant = 0;
+    bool all_keys = true;
+    for (size_t i = 0; i < sizeof typed / sizeof typed[0]; i++)
+    {
+        for (int k = 0; k < 2 && typed[i].keys[k]; k++)
+            all_keys &= type_keysym(typed[i].keys[k]);
+        want[nwant++] = typed[i].result;
+    }
+    XSync(g_dpy, False);
+    CHECK(all_keys);
+    uint32_t got[32];
+    int ngot = 0;
+    Event ev;
+    for (int i = 0; i < 60; i++)
+    {
+        window_begin_frame(w);
+        while (poll_event(w, &ev))
+            if (ev.type == EVENT_CHAR && ngot < 32)
+                got[ngot++] = ev.data.codepoint;
+        time_sleep(4);
+    }
+    bool same = ngot == nwant;
+    for (int i = 0; same && i < nwant; i++)
+        same = got[i] == want[i];
+    if (!same)
+    {
+        printf("  typed %d Portuguese characters, got %d:", nwant, ngot);
+        for (int i = 0; i < ngot; i++)
+            printf(" U+%04X", (unsigned)got[i]);
+        printf("\n  expected:");
+        for (int i = 0; i < nwant; i++)
+            printf(" U+%04X", (unsigned)want[i]);
+        printf("\n");
+    }
+    CHECK(same);
+    CHECK(system("setxkbmap us 2> /dev/null") == 0);
+    XSync(g_dpy, False);
+    drain(w);
+}
+
+/* ---- text and shortcuts ---- */
+
+typedef struct
+{
+    uint32_t chars[16];
+    int nchars;
+    int keys[16];
+    int mods[16];
+    bool down[16];
+    int nkeys;
+} Got;
+
+static void gather(PlatformWindow *w, Got *g)
+{
+    Event ev;
+    memset(g, 0, sizeof *g);
+    for (int i = 0; i < 25; i++)
+    {
+        window_begin_frame(w);
+        while (poll_event(w, &ev))
+        {
+            if (ev.type == EVENT_CHAR && g->nchars < 16)
+                g->chars[g->nchars++] = ev.data.codepoint;
+            else if (ev.type == EVENT_KEY && g->nkeys < 16)
+            {
+                g->keys[g->nkeys] = ev.data.key.key;
+                g->mods[g->nkeys] = ev.data.key.mods;
+                g->down[g->nkeys] = ev.data.key.down;
+                g->nkeys++;
+            }
+        }
+        time_sleep(3);
+    }
+}
+
+/* the press of `key` with the keys of `held` down before it, in order; released after, in the opposite order */
+static void chord(KeySym key, const KeySym *held, int nheld)
+{
+    for (int i = 0; i < nheld; i++)
+        XTestFakeKeyEvent(g_dpy, XKeysymToKeycode(g_dpy, held[i]), True, 0);
+    XTestFakeKeyEvent(g_dpy, XKeysymToKeycode(g_dpy, key), True, 0);
+    XTestFakeKeyEvent(g_dpy, XKeysymToKeycode(g_dpy, key), False, 0);
+    for (int i = nheld - 1; i >= 0; i--)
+        XTestFakeKeyEvent(g_dpy, XKeysymToKeycode(g_dpy, held[i]), False, 0);
+    XSync(g_dpy, False);
+}
+
+/* The rule (platform.h): a key pressed while Ctrl or Super is held is a shortcut and types nothing. Xlib answers Ctrl+1,
+   Ctrl+minus, Ctrl+comma with the plain character and Ctrl+space with a space, so those used to be typed. */
+static void test_chord_text(PlatformWindow *w)
+{
+    if (!XSupportsLocale())
+    {
+        printf("SKIP chord text: Xlib does not support the locale\n");
+        return;
+    }
+    drain(w);
+    static const KeySym ctrl[] = {XK_Control_L}, ctrl_shift[] = {XK_Control_L, XK_Shift_L}, super_[] = {XK_Super_L},
+                        ctrl_alt[] = {XK_Control_L, XK_Alt_L}, shift[] = {XK_Shift_L};
+    static const struct
+    {
+        const char *name;
+        KeySym key;
+        const KeySym *held;
+        int nheld;
+        int key_mods;
+    } chords[] = {
+        {"Ctrl+a", XK_a, ctrl, 1, KEYMOD_CTRL},
+        {"Ctrl+Shift+a", XK_a, ctrl_shift, 2, KEYMOD_CTRL | KEYMOD_SHIFT},
+        {"Ctrl+1", XK_1, ctrl, 1, KEYMOD_CTRL},
+        {"Ctrl+minus", XK_minus, ctrl, 1, KEYMOD_CTRL},
+        {"Ctrl+comma", XK_comma, ctrl, 1, KEYMOD_CTRL},
+        {"Ctrl+space", XK_space, ctrl, 1, KEYMOD_CTRL},
+        {"Ctrl+Alt+e", XK_e, ctrl_alt, 2, KEYMOD_CTRL | KEYMOD_ALT},
+        {"Super+a", XK_a, super_, 1, KEYMOD_SUPER},
+        {"Super+1", XK_1, super_, 1, KEYMOD_SUPER},
+    };
+    for (size_t i = 0; i < sizeof chords / sizeof chords[0]; i++)
+    {
+        chord(chords[i].key, chords[i].held, chords[i].nheld);
+        Got g;
+        gather(w, &g);
+        int pressed_mods = -1;
+        for (int k = 0; k < g.nkeys; k++)
+            if (g.down[k] && g.keys[k] != KEY_LEFT_CONTROL && g.keys[k] != KEY_LEFT_SHIFT && g.keys[k] != KEY_LEFT_SUPER &&
+                g.keys[k] != KEY_LEFT_ALT)
+                pressed_mods = g.mods[k];
+        if (g.nchars)
+            printf("  %s typed %d characters, the first U+%04X\n", chords[i].name, g.nchars, (unsigned)g.chars[0]);
+        CHECK(g.nchars == 0);
+        CHECK(pressed_mods == chords[i].key_mods);
+    }
+    /* the same keys without the modifier type */
+    static const struct
+    {
+        KeySym key;
+        const KeySym *held;
+        int nheld;
+        uint32_t text;
+    } plain[] = {{XK_a, NULL, 0, 'a'}, {XK_1, NULL, 0, '1'}, {XK_a, shift, 1, 'A'}, {XK_space, NULL, 0, ' '}};
+    for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++)
+    {
+        chord(plain[i].key, plain[i].held, plain[i].nheld);
+        Got g;
+        gather(w, &g);
+        CHECK(g.nchars == 1 && g.chars[0] == plain[i].text);
+    }
+}
+
+/* AltGr is a level of the key, not Ctrl: what the layout puts there is text, and the event says no Ctrl. The Portuguese
+   layout has '@' on AltGr+2. */
+static void test_altgr_text(PlatformWindow *w)
+{
+    if (!XSupportsLocale() || strcmp(nl_langinfo(CODESET), "UTF-8") != 0 || !getenv("ZP_PRIVATE_X") ||
+        system("setxkbmap pt 2> /dev/null") != 0)
+    {
+        printf("SKIP altgr: needs a UTF-8 locale, a private X server and setxkbmap\n");
+        return;
+    }
+    XSync(g_dpy, False);
+    drain(w);
+    CHECK(type_keysym(XK_at));
+    CHECK(type_keysym(XK_EuroSign));
+    XSync(g_dpy, False);
+    Got g;
+    gather(w, &g);
+    CHECK(g.nchars == 2 && g.chars[0] == '@' && g.chars[1] == 0x20AC);
+    for (int k = 0; k < g.nkeys; k++)
+        CHECK(!(g.mods[k] & KEYMOD_CTRL));
+    CHECK(system("setxkbmap us 2> /dev/null") == 0);
+    XSync(g_dpy, False);
+    drain(w);
+}
+
+/* The clipboard shortcuts of the old desktops arrive as the key with its modifier: a GUI binds them to paste, copy and
+   cut next to Ctrl+V, Ctrl+C and Ctrl+X. None of them types anything. */
+static void test_clipboard_shortcuts(PlatformWindow *w)
+{
+    drain(w);
+    static const KeySym shift[] = {XK_Shift_L}, ctrl[] = {XK_Control_L};
+    static const struct
+    {
+        const char *name;
+        KeySym key;
+        const KeySym *held;
+        int want_key, want_mods;
+    } k[] = {
+        {"Shift+Insert", XK_Insert, shift, KEY_INSERT, KEYMOD_SHIFT},
+        {"Ctrl+Insert", XK_Insert, ctrl, KEY_INSERT, KEYMOD_CTRL},
+        {"Shift+Delete", XK_Delete, shift, KEY_DELETE, KEYMOD_SHIFT},
+    };
+    for (size_t i = 0; i < 3; i++)
+    {
+        chord(k[i].key, k[i].held, 1);
+        Got g;
+        gather(w, &g);
+        int found = -1;
+        for (int j = 0; j < g.nkeys; j++)
+            if (g.down[j] && g.keys[j] == k[i].want_key)
+                found = g.mods[j];
+        if (found != k[i].want_mods)
+            printf("  %s arrived with modifiers %d, wanted %d\n", k[i].name, found, k[i].want_mods);
+        CHECK(found == k[i].want_mods);
+        CHECK(g.nchars == 0);
+    }
+}
+
 
 static void test_key_sweep(PlatformWindow *w)
 {
@@ -1056,6 +1440,91 @@ static void test_mouse_captured_focus(PlatformWindow *w)
     drain(w);
 }
 
+/* A slow frame behind a fast mouse: thousands of moves and, among them, a click, keys and wheel steps. The list of events
+   of a frame holds 256, and the moves are what it folds; what a program needs from the frame is all there: every button and
+   key edge once and in order, every wheel step, the last position, the moves' deltas adding up. */
+static void test_storm_keeps_edges(PlatformWindow *w)
+{
+    static const KeySym keys[] = {XK_a, XK_s, XK_d, XK_f, XK_g};
+    const int moves = 4000;
+    window_set_position(w, 100, 100);
+    drain(w);
+    pointer_to(10, 10);
+    drain(w);
+    int last_x = 0, last_y = 0;
+    for (int i = 0; i < moves; i++)
+    {
+        last_x = 2 + (i * 7) % 58; /* inside the window, which is 64 by 64 */
+        last_y = 2 + (i * 3) % 58;
+        int rx, ry;
+        Window child;
+        XTranslateCoordinates(g_dpy, g_win, DefaultRootWindow(g_dpy), last_x, last_y, &rx, &ry, &child);
+        XTestFakeMotionEvent(g_dpy, -1, rx, ry, 0);
+        if (i == moves / 4)
+            XTestFakeButtonEvent(g_dpy, 1, True, 0);
+        if (i == 3 * moves / 4)
+            XTestFakeButtonEvent(g_dpy, 1, False, 0);
+        if (i % 400 == 0)
+        {
+            KeyCode code = XKeysymToKeycode(g_dpy, keys[(i / 400) % 5]);
+            XTestFakeKeyEvent(g_dpy, code, True, 0);
+            XTestFakeKeyEvent(g_dpy, code, False, 0);
+            XTestFakeButtonEvent(g_dpy, 4, True, 0);
+            XTestFakeButtonEvent(g_dpy, 4, False, 0);
+        }
+        if (i % 500 == 0)
+            XFlush(g_dpy); /* the server works while the test is still sending */
+    }
+    XSync(g_dpy, False);
+    XSync((Display *)window_native_handle(w, NATIVE_DISPLAY), False);
+
+    window_begin_frame(w);
+    int downs = 0, ups = 0, key_downs = 0, key_ups = 0, wheel = 0, nmoves = 0, order_ok = 1, in_order_x = -1, in_order_y = -1;
+    int press_pos = -1;
+    Event ev;
+    for (int n = 0; poll_event(w, &ev); n++)
+    {
+        switch (ev.type)
+        {
+        case EVENT_MOUSE_BUTTON:
+            if (ev.data.mouse.down)
+                downs++, press_pos = n;
+            else
+                ups++, order_ok &= press_pos >= 0 && n > press_pos;
+            break;
+        case EVENT_KEY:
+            if (ev.data.key.down)
+                key_downs++;
+            else
+                key_ups++;
+            break;
+        case EVENT_MOUSE_WHEEL:
+            wheel += (int)ev.data.wheel.y;
+            break;
+        case EVENT_MOUSE_MOVE:
+            nmoves++;
+            in_order_x = ev.data.mouse.x;
+            in_order_y = ev.data.mouse.y;
+            break;
+        default:
+            break;
+        }
+    }
+    const int steps = (moves + 399) / 400;
+    printf("  one frame with %d moves: %d move events, %d button down %d up, %d key down %d up, wheel %d of %d\n", moves,
+           nmoves, downs, ups, key_downs, key_ups, wheel, steps);
+    CHECK(downs == 1 && ups == 1 && order_ok);
+    CHECK(key_downs == steps && key_ups == steps);
+    CHECK(wheel == steps);
+    CHECK(mouse_wheel(w) == (float)steps);
+    CHECK(in_order_x == last_x && in_order_y == last_y);
+    CHECK(mouse_x(w) == last_x && mouse_y(w) == last_y);
+    CHECK(nmoves <= 256);
+    CHECK(mouse_button_pressed(w, MOUSE_LEFT)); /* press and release in one frame: the state still shows the click ... */
+    drain(w);
+    CHECK(!mouse_button_down(w, MOUSE_LEFT)); /* ... and lets go of it in the next */
+}
+
 static void test_mouse_captured(PlatformWindow *w)
 {
     pointer_to(20, 20);
@@ -1209,9 +1678,15 @@ int main(void)
             XMapWindow(g_dpy, g_other);
             XSync(g_dpy, False);
             test_real_keys(w);
+            test_requests_per_frame(w);
             test_same_frame(w);
             test_text_once(w);
+            test_text_while_waiting(w);
             test_dead_key(w);
+            test_portuguese_text(w);
+            test_chord_text(w);
+            test_altgr_text(w);
+            test_clipboard_shortcuts(w);
             test_grab_keeps_keys(w);
             test_key_sweep(w);
             test_keys_together(w);
@@ -1223,6 +1698,7 @@ int main(void)
             test_held_through_changes(w);
             test_many_and_long(w);
             test_mouse_drag_and_bursts(w);
+            test_storm_keeps_edges(w);
             test_mouse_captured_focus(w);
             XDestroyWindow(g_dpy, g_other);
         }

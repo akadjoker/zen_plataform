@@ -107,6 +107,69 @@ static uint32_t next_pixel(uint32_t *seed)
     return *seed; /* every channel, alpha included, is exercised */
 }
 
+/* The checksums of the PNG the clipboard holds, worked out the slow, plain way: the CRC-32 of every chunk bit by bit, and
+   the Adler-32 of the zlib stream of the IDAT chunk (stored blocks) byte by byte. The decoder does not look at either,
+   so a round trip cannot say they are right. */
+static uint32_t slow_crc(const uint8_t *p, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++)
+    {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    }
+    return ~c;
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static bool png_checksums_ok(const uint8_t *png, size_t n)
+{
+    bool saw_idat = false, saw_iend = false;
+    size_t at = 8;
+    while (at + 12 <= n)
+    {
+        uint32_t len = be32(png + at);
+        if (at + 12 + (size_t)len > n || slow_crc(png + at + 4, 4 + (size_t)len) != be32(png + at + 8 + len))
+            return false;
+        const uint8_t *data = png + at + 8;
+        if (memcmp(png + at + 4, "IDAT", 4) == 0)
+        {
+            saw_idat = true;
+            /* zlib header (2), stored blocks (5 bytes of header each), Adler-32 (4) */
+            size_t z = 2;
+            uint32_t a = 1, b = 0;
+            bool last = false;
+            while (!last)
+            {
+                if (z + 5 > len || (data[z] & 6) != 0)
+                    return false;
+                last = data[z] & 1;
+                uint32_t blen = data[z + 1] | (uint32_t)data[z + 2] << 8;
+                if ((uint32_t)(data[z + 3] | data[z + 4] << 8) != (~blen & 0xFFFFu) || z + 5 + blen + 4 > len)
+                    return false;
+                z += 5;
+                for (uint32_t i = 0; i < blen; i++)
+                {
+                    a = (a + data[z + i]) % 65521u;
+                    b = (b + a) % 65521u;
+                }
+                z += blen;
+            }
+            if (z + 4 != len || be32(data + z) != (b << 16 | a))
+                return false;
+        }
+        if (memcmp(png + at + 4, "IEND", 4) == 0)
+            saw_iend = true;
+        at += 12 + (size_t)len;
+    }
+    return saw_idat && saw_iend && at == n;
+}
+
 static void check_image_round_trip(int w, int h, uint32_t seed)
 {
     Framebuffer src;
@@ -121,6 +184,7 @@ static void check_image_round_trip(int w, int h, uint32_t seed)
     uint8_t *png = clipboard_get_data(CLIPBOARD_PNG, &n);
     static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     CHECK(png && n > 8 && memcmp(png, sig, 8) == 0);
+    CHECK(png && png_checksums_ok(png, n));
     fs_free(png);
 
     Framebuffer out = {0};
@@ -169,14 +233,67 @@ static void test_images(void)
     clipboard_set(NULL);
 }
 
+/* The primary selection over the fake backend's second buffer: independent of the clipboard, same ownership of the strings. */
+static void test_primary(void)
+{
+    CHECK(clipboard_has_primary_support());
+    CHECK(strcmp(clipboard_get_primary(), "") == 0); /* never NULL */
+    CHECK(clipboard_set_primary("selected \xC3\xA7"));
+    CHECK(strcmp(clipboard_get_primary(), "selected \xC3\xA7") == 0);
+
+    /* two places for text: setting one leaves the other, and clearing one leaves the other */
+    clipboard_set("copied");
+    CHECK(strcmp(clipboard_get(), "copied") == 0);
+    CHECK(strcmp(clipboard_get_primary(), "selected \xC3\xA7") == 0);
+    CHECK(clipboard_set_primary("selected again"));
+    CHECK(strcmp(clipboard_get(), "copied") == 0);
+    clipboard_set(NULL);
+    CHECK(strcmp(clipboard_get_primary(), "selected again") == 0);
+    clipboard_set("copied");
+    CHECK(clipboard_set_primary(NULL));
+    CHECK(strcmp(clipboard_get_primary(), "") == 0);
+    CHECK(strcmp(clipboard_get(), "copied") == 0);
+
+    /* "" gives it up as NULL does; the platform keeps its own copy of what it is given */
+    char mine[] = "mutable";
+    CHECK(clipboard_set_primary(mine));
+    mine[0] = 'X';
+    CHECK(strcmp(clipboard_get_primary(), "mutable") == 0);
+    CHECK(clipboard_set_primary(""));
+    CHECK(strcmp(clipboard_get_primary(), "") == 0);
+
+    /* the string of clipboard_get stays valid after a clipboard_get_primary (and the other way): a buffer each */
+    clipboard_set("clip");
+    clipboard_set_primary("prim");
+    const char *c = clipboard_get();
+    const char *p = clipboard_get_primary();
+    CHECK(strcmp(c, "clip") == 0 && strcmp(p, "prim") == 0 && c != p);
+
+    /* a large text and an embedded NUL's worth of binary-looking bytes survive */
+    size_t big = 3u << 20;
+    char *text = malloc(big + 1);
+    memset(text, 'x', big);
+    text[big] = '\0';
+    CHECK(clipboard_set_primary(text));
+    CHECK(strlen(clipboard_get_primary()) == big);
+    free(text);
+    clipboard_set_primary(NULL);
+    clipboard_set(NULL);
+}
+
 int main(void)
 {
+    /* before platform_init there is nothing: no support, nothing set, nothing read, never NULL */
+    CHECK(!clipboard_has_primary_support());
+    CHECK(!clipboard_set_primary("x"));
+    CHECK(strcmp(clipboard_get_primary(), "") == 0);
     if (!platform_init())
         return 1;
     test_text();
     test_items();
     test_bad_arguments();
     test_images();
+    test_primary();
     platform_shutdown();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

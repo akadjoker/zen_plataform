@@ -18,7 +18,9 @@
 #include <android/asset_manager.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <android/api-level.h>
 #include <EGL/egl.h>
+#include <jni.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -192,14 +194,15 @@ static bool egl_init_context(BackendWindow *b, const GLConfig *gl)
     const EGLint attribs[] = {
         EGL_RENDERABLE_TYPE, major >= 3 ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_ES2_BIT,
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, gl->alpha ? 8 : 0,
         EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
         EGL_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
         EGL_SAMPLES, gl->msaa,
         EGL_NONE};
     EGLint count = 0;
     if (!eglChooseConfig(b->dpy, attribs, &b->config, 1, &count) || count == 0)
-        return error_set("no EGL configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        return error_set("no EGL configuration with %s, depth 24, stencil 8 and %d samples", gl->alpha ? "RGBA8" : "RGB8",
+                         gl->msaa);
 
     EGLint ctx_attribs[9];
     int n = 0;
@@ -480,6 +483,28 @@ void backend_destroy(BackendWindow *b)
     if (g_app)
         g_app->userData = NULL;
     free(b);
+}
+
+/* The looper is what the glue's events (the command pipe, the input queue) and ALooper_wake are on, so the sleep is
+   ALooper_pollOnce, which takes nothing off them: an ident >= 0 says a source has something, and it stays there, level
+   triggered, until backend_pump_events runs its process function. A wake is consumed by pollOnce itself (it returns
+   ALOOPER_POLL_WAKE), also one that was posted before: ALooper_wake is not lost when no poll is running. Not built here
+   (no NDK on this machine): written against the same three calls backend_pump_events makes. */
+bool backend_wait_events(int64_t timeout_ns)
+{
+    int64_t ms = core_wait_ms(timeout_ns);
+    int events = 0;
+    void *data = NULL;
+    int r = ALooper_pollOnce(ms > 0x7fffffff ? 0x7fffffff : (int)ms, NULL, &events, &data);
+    return r != ALOOPER_POLL_TIMEOUT;
+}
+
+/* From any thread. g_app is cleared when android_main ends; the glue frees the struct later than that. */
+void backend_wake(void)
+{
+    struct android_app *app = __atomic_load_n(&g_app, __ATOMIC_ACQUIRE);
+    if (app && app->looper)
+        ALooper_wake(app->looper);
 }
 
 void backend_pump_events(BackendWindow *b, Core *core)
@@ -847,6 +872,25 @@ void backend_set_mouse_mode(BackendWindow *b, int mode)
     (void)mode;
 }
 
+/* There is no primary selection here (the middle button pastes nothing): the calls say so (clipboard_has_primary_support). */
+bool backend_primary_supported(void)
+{
+    return false;
+}
+
+bool backend_primary_set(const char *utf8, size_t len)
+{
+    (void)utf8, (void)len;
+    return false;
+}
+
+void *backend_primary_get(size_t *size)
+{
+    if (size)
+        *size = 0;
+    return NULL;
+}
+
 /* No system clipboard yet: the content stays inside the app. */
 bool backend_clipboard_set(const ClipboardItem *items, int count)
 {
@@ -909,15 +953,114 @@ const char *os_backend_data_dir(void)
 /*  entry point - the glue calls this; we wire callbacks and run user main()  */
 /* ========================================================================== */
 
+/* Immersive: the status and navigation bars hidden, back with a swipe from the
+ * edge. Java calls that touch the window must run on the UI thread, which is
+ * where the activity callbacks run, with activity->env as its JNIEnv; so the
+ * glue's focus callback is wrapped and the bars are hidden each time the
+ * window gains focus (the system shows them again after a dialog or a resume). */
+static void (*g_glue_focus_changed)(ANativeActivity *, int);
+
+/* A lookup that failed leaves an exception pending, and no JNI call may follow it. */
+static bool jni_failed(JNIEnv *env)
+{
+    if (!(*env)->ExceptionCheck(env))
+        return false;
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
+static jobject call_object(JNIEnv *env, jobject target, const char *name, const char *signature)
+{
+    jclass type = (*env)->GetObjectClass(env, target);
+    jmethodID method = (*env)->GetMethodID(env, type, name, signature);
+    (*env)->DeleteLocalRef(env, type);
+    if (!method || jni_failed(env))
+        return NULL;
+    jobject result = (*env)->CallObjectMethod(env, target, method);
+    return jni_failed(env) ? NULL : result;
+}
+
+static void hide_system_bars(ANativeActivity *activity)
+{
+    JNIEnv *env = activity->env;
+    jobject window = call_object(env, activity->clazz, "getWindow", "()Landroid/view/Window;");
+    if (window && android_get_device_api_level() >= 30)
+    {
+        jobject controller = call_object(env, window, "getInsetsController", "()Landroid/view/WindowInsetsController;");
+        jclass types = (*env)->FindClass(env, "android/view/WindowInsets$Type");
+        if (jni_failed(env))
+            types = NULL;
+        jmethodID bars = types ? (*env)->GetStaticMethodID(env, types, "systemBars", "()I") : NULL;
+        if (jni_failed(env))
+            bars = NULL;
+        if (controller && bars)
+        {
+            const jint which = (*env)->CallStaticIntMethod(env, types, bars);
+            jclass type = (*env)->GetObjectClass(env, controller);
+            jmethodID behavior = (*env)->GetMethodID(env, type, "setSystemBarsBehavior", "(I)V");
+            if (jni_failed(env))
+                behavior = NULL;
+            jmethodID hide = (*env)->GetMethodID(env, type, "hide", "(I)V");
+            if (jni_failed(env))
+                hide = NULL;
+            if (behavior)
+                (*env)->CallVoidMethod(env, controller, behavior, 2 /* BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE */);
+            if (hide)
+                (*env)->CallVoidMethod(env, controller, hide, which);
+            (*env)->DeleteLocalRef(env, type);
+        }
+        if (types)
+            (*env)->DeleteLocalRef(env, types);
+        if (controller)
+            (*env)->DeleteLocalRef(env, controller);
+    }
+    else if (window)
+    {
+        jobject decor = call_object(env, window, "getDecorView", "()Landroid/view/View;");
+        if (decor)
+        {
+            jclass type = (*env)->GetObjectClass(env, decor);
+            jmethodID set = (*env)->GetMethodID(env, type, "setSystemUiVisibility", "(I)V");
+            if (jni_failed(env))
+                set = NULL;
+            /* IMMERSIVE_STICKY | FULLSCREEN | HIDE_NAVIGATION and the matching LAYOUT_ flags. */
+            if (set)
+                (*env)->CallVoidMethod(env, decor, set, 0x1000 | 0x4 | 0x2 | 0x400 | 0x200 | 0x100);
+            (*env)->DeleteLocalRef(env, type);
+            (*env)->DeleteLocalRef(env, decor);
+        }
+    }
+    jni_failed(env);
+    if (window)
+        (*env)->DeleteLocalRef(env, window);
+}
+
+static void on_window_focus_changed(ANativeActivity *activity, int focused)
+{
+    if (focused)
+        hide_system_bars(activity);
+    if (g_glue_focus_changed)
+        g_glue_focus_changed(activity, focused);
+}
+
+void zen_glue_on_create(ANativeActivity *activity, void *saved_state, size_t saved_state_size);
+
+JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *activity, void *saved_state, size_t saved_state_size)
+{
+    zen_glue_on_create(activity, saved_state, saved_state_size);
+    g_glue_focus_changed = activity->callbacks->onWindowFocusChanged;
+    activity->callbacks->onWindowFocusChanged = on_window_focus_changed;
+}
+
 extern int main(void);
 
 void android_main(struct android_app *app)
 {
-    g_app = app;
+    __atomic_store_n(&g_app, app, __ATOMIC_RELEASE);
     app->onAppCmd = handle_cmd;
     app->onInputEvent = handle_input;
 
     main();
 
-    g_app = NULL;
+    __atomic_store_n(&g_app, NULL, __ATOMIC_RELEASE);
 }

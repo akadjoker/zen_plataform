@@ -33,10 +33,11 @@ bool ui_mouse_in(const UiContext *ui, UiRect r)
            ui->in.mouse_x < r.x + r.w && ui->in.mouse_y < r.y + r.h;
 }
 
-/* True when the mouse is over r and not swallowed by a higher popup. */
+/* True when the mouse is over r, over the part of the screen that is drawn (what a group, a window or a popup clips to: a widget
+   the panel hides does not take the mouse), and not swallowed by a higher popup. */
 bool ui_hovered(UiContext *ui, UiRect r)
 {
-    if (!ui_mouse_in(ui, r))
+    if (!ui_mouse_in(ui, r) || !ui_mouse_in(ui, ui->clip))
         return false;
     if (ui->overlay_active && ui->layer < ui->overlay_layer &&
         ui_mouse_in(ui, ui->overlay_rect))
@@ -259,7 +260,8 @@ bool zui_knob(UiContext *ui, const char *label, float *value, float min, float m
         zui_request_cursor(ui, CURSOR_HAND);
 
     float frac = max > min ? (*value - min) / (max - min) : 0.0f;
-    if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
 
     /* body: filled circle (round-rect with radius = half) + ring */
     UiRect body = zui_rect(cx - radius, cy - radius, radius * 2, radius * 2);
@@ -304,22 +306,27 @@ bool zui_progress(UiContext *ui, float fraction)
     return false;
 }
 
-/* Length in bytes of the UTF-8 char that ends just before byte offset `at`. */
+/* Length in bytes of the UTF-8 char that ends just before byte offset `at` (at most 4: a run of stray continuation bytes is
+   not one character). */
 static int utf8_prev_len(const char *s, int at)
 {
     int n = 1;
-    while (at - n > 0 && ((uint8_t)s[at - n] & 0xC0) == 0x80)
+    while (n < 4 && at - n > 0 && ((uint8_t)s[at - n] & 0xC0) == 0x80)
         n++;
     return n;
 }
-/* Length in bytes of the UTF-8 char starting at byte offset `at`. */
-static int utf8_at_len(const char *s, int at)
+/* Length in bytes of the UTF-8 char starting at byte offset `at` of a string of `len` bytes: the start byte and the
+   continuation bytes that really follow it. A byte that claims a longer character than there are bytes left (a Latin-1
+   name, a string cut in the middle of a character) is one character of its own: the length never goes past the end,
+   which Delete and Right used to, moving memory by a negative size. */
+static int utf8_at_len(const char *s, int at, int len)
 {
     uint8_t c = (uint8_t)s[at];
-    if (c >= 0xF0) return 4;
-    if (c >= 0xE0) return 3;
-    if (c >= 0xC0) return 2;
-    return 1;
+    int want = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    int n = 1;
+    while (n < want && at + n < len && ((uint8_t)s[at + n] & 0xC0) == 0x80)
+        n++;
+    return n;
 }
 /* Encode codepoint to UTF-8 in out (<=4 bytes); returns the byte count. */
 static int utf8_encode(uint32_t cp, char out[4])
@@ -368,7 +375,7 @@ bool zui_text_input(UiContext *ui, const char *label, char *buf, int cap)
                 int d = ui->in.mouse_x - gx; if (d < 0) d = -d;
                 if (d < bestd) { bestd = d; best = i; }
                 if (i == len) break;
-                i += utf8_at_len(buf, i);
+                i += utf8_at_len(buf, i, len);
             }
             ui->caret = best;
         }
@@ -394,14 +401,14 @@ bool zui_text_input(UiContext *ui, const char *label, char *buf, int cap)
             }
             else if (key == KEY_DELETE && ui->caret < len)
             {
-                int n = utf8_at_len(buf, ui->caret);
+                int n = utf8_at_len(buf, ui->caret, len);
                 memmove(buf + ui->caret, buf + ui->caret + n, (size_t)(len - ui->caret - n + 1));
                 len -= n; changed = true;
             }
             else if (key == KEY_LEFT && ui->caret > 0)
                 ui->caret -= utf8_prev_len(buf, ui->caret);
             else if (key == KEY_RIGHT && ui->caret < len)
-                ui->caret += utf8_at_len(buf, ui->caret);
+                ui->caret += utf8_at_len(buf, ui->caret, len);
             else if (key == KEY_HOME)
                 ui->caret = 0;
             else if (key == KEY_END)
@@ -491,6 +498,16 @@ bool zui_selectable(UiContext *ui, const char *label, bool selected)
     return false;
 }
 
+/* The part of `inner` that is inside `outer` (an empty rectangle, width and height 0, when they do not meet). */
+static UiRect ui_rect_within(UiRect outer, UiRect inner)
+{
+    int x0 = inner.x > outer.x ? inner.x : outer.x;
+    int y0 = inner.y > outer.y ? inner.y : outer.y;
+    int x1 = inner.x + inner.w < outer.x + outer.w ? inner.x + inner.w : outer.x + outer.w;
+    int y1 = inner.y + inner.h < outer.y + outer.h ? inner.y + inner.h : outer.y + outer.h;
+    return zui_rect(x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0);
+}
+
 int zui_listbox(UiContext *ui, const char *id_str, const char **items, int count, int *selected, int rows)
 {
     UiRect r = ui_layout_next(ui);
@@ -521,7 +538,10 @@ int zui_listbox(UiContext *ui, const char *id_str, const char **items, int count
     if (content_h > total_h)
         clip.w -= ui->style.scrollbar;
     UiRect saved_clip = ui->clip;
-    ui->clip = clip;
+    /* what the rows draw stays inside the panel the list is in too (a group, a window): a list taller than the room it was
+       given (a cell of one row and a hint of several) used to spill its last lines out under the panel */
+    UiRect visible = ui_rect_within(saved_clip, clip);
+    ui->clip = visible;
 
     int start_y = r.y - (int)*scroll;
     int changed_idx = -1;
@@ -534,7 +554,7 @@ int zui_listbox(UiContext *ui, const char *id_str, const char **items, int count
         UiRect row_rect = zui_rect(r.x, iy, clip.w, row_h);
         int id = ui_next_id(ui);
         /* clamp the hover test to the visible viewport and respect popups above */
-        bool hovered = ui_mouse_in(ui, clip) && ui_hovered(ui, row_rect);
+        bool hovered = ui_mouse_in(ui, visible) && ui_hovered(ui, row_rect);
         if (hovered) ui->hot = id;
         if (hovered && ui->in.mouse_pressed) ui->active = id;
 
@@ -1337,8 +1357,11 @@ bool zui_group_begin(UiContext *ui, const char *id_str, UiRect bounds, int flags
                               bounds.y + ui->style.pad_y - (int)*scroll_y,
                               inner_w,
                               bounds.h - 2 * ui->style.pad_y);
+    UiRect outer_clip = ui->clip; /* the panel this group is in (the window, when it is not in another group) */
     ui_push_container(ui, content, ui->layer);
-    ui->clip = bounds; /* push saved the outer clip; group_end restores it */
+    /* push saved the outer clip; group_end restores it. The group's own clip is cut by it: a group bigger than the room the panel
+       it is in gives it must not draw (or take the mouse) outside that panel */
+    ui->clip = ui_rect_within(outer_clip, bounds);
 
     if (ui->group_sp < 4)
     {
@@ -1440,11 +1463,12 @@ bool zui_window_begin(UiContext *ui, const char *title, UiRect *bounds)
                               bounds->y + th + ui->style.pad_y,
                               bounds->w - 2 * ui->style.pad_x,
                               bounds->h - th - 2 * ui->style.pad_y);
+    UiRect outer_clip = ui->clip; /* the panel this window is in (the whole screen, for a window of its own) */
     ui_push_container(ui, content, wl);
     /* Clip content to the window body so widgets (e.g. an expanded tree) can't
-       spill outside. The push saved the previous clip; window_end restores it. */
-    ui->clip = zui_rect(bounds->x, bounds->y + th,
-                        bounds->w, bounds->h - th);
+       spill outside, and to the panel the window is in. The push saved the previous clip; window_end restores it. */
+    ui->clip = ui_rect_within(outer_clip, zui_rect(bounds->x, bounds->y + th,
+                                                   bounds->w, bounds->h - th));
     return true;
 }
 

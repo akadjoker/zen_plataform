@@ -11,6 +11,7 @@
  */
 #include "gesture_internal.h"
 
+#include <float.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -140,7 +141,10 @@ void gesture_feed(GestureState *g, GestureAction action, int count, const GVec2 
 
             float distance = dist_n(g, g->down_a, g->up_pos);
             double dt = now - g->swipe_start;
-            float intensity = dt > 0 ? distance / (float)dt : 0.0f;
+            /* A lift-off that reads the same time as the touch-down (a flick faster than the clock ticks, which a fast
+               machine and a coarse clock make real) is the fastest swipe there is, not a still finger: its speed is
+               unbounded, as long as the finger moved at all. */
+            float intensity = dt > 0 ? distance / (float)dt : (distance > 0.0f ? FLT_MAX : 0.0f);
 
             if (intensity > FORCE_TO_SWIPE && g->current != GESTURE_DRAG)
             {
@@ -251,6 +255,23 @@ void gesture_update(GestureState *g, double now)
     if (g->current == GESTURE_SWIPE_RIGHT || g->current == GESTURE_SWIPE_UP ||
         g->current == GESTURE_SWIPE_LEFT || g->current == GESTURE_SWIPE_DOWN)
         g->current = GESTURE_NONE;
+}
+
+bool gesture_update_pending(const GestureState *g)
+{
+    switch (g->current)
+    {
+    case GESTURE_TAP:
+    case GESTURE_DOUBLETAP:
+        return g->point_count < 2;
+    case GESTURE_SWIPE_RIGHT:
+    case GESTURE_SWIPE_UP:
+    case GESTURE_SWIPE_LEFT:
+    case GESTURE_SWIPE_DOWN:
+        return true;
+    default:
+        return false;
+    }
 }
 
 unsigned gesture_state_detected(const GestureState *g)

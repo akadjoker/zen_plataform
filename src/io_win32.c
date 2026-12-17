@@ -49,6 +49,11 @@ static size_t h_read(IoStream *s, void *dst, size_t n)
         DWORD got = 0;
         if (!ReadFile(handle_of(s), p + done, want, &got, NULL))
         {
+            if (GetLastError() == ERROR_BROKEN_PIPE) /* the other end of a pipe closed: that is the end of the data */
+            {
+                s->eof = true;
+                break;
+            }
             win32_error("read failed", NULL);
             break;
         }
@@ -82,6 +87,10 @@ static size_t h_write(IoStream *s, const void *src, size_t n)
 
 static bool h_flush(IoStream *s)
 {
+    /* FlushFileBuffers wants a handle with write access (GENERIC_WRITE) and fails with "access denied" on one opened to read;
+       there is nothing of ours to flush then, and fsync on a descriptor opened to read says the same: success */
+    if (s->read_only)
+        return true;
     if (FlushFileBuffers(handle_of(s)))
         return true;
     return win32_error("flush failed", NULL);
@@ -99,7 +108,7 @@ static const IoVTable k_handle_vt = {h_size, h_seek, h_read, h_write, h_flush, h
 IoStream *io_platform_open_file(const char *path, int flags)
 {
     wchar_t wide[PATH_CAP];
-    if (!win32_widen(path, wide, PATH_CAP))
+    if (!win32_widen_path(path, wide, PATH_CAP))
         return NULL;
 
     DWORD access = 0;
@@ -123,7 +132,10 @@ IoStream *io_platform_open_file(const char *path, int flags)
         win32_error("cannot open", path);
         return NULL;
     }
-    if (GetFileType(h) == FILE_TYPE_UNKNOWN || (GetFileAttributesW(wide) & FILE_ATTRIBUTE_DIRECTORY))
+    /* INVALID_FILE_ATTRIBUTES is 0xFFFFFFFF, which has the directory bit: it says "no attributes" (a pipe or a device opened
+       through CreateFileW, a file gone since), not "a directory" */
+    DWORD attributes = GetFileAttributesW(wide);
+    if (GetFileType(h) == FILE_TYPE_UNKNOWN || (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
     {
         CloseHandle(h);
         error_set("cannot open '%s': is a directory", path);
@@ -137,13 +149,44 @@ IoStream *io_platform_open_file(const char *path, int flags)
         return NULL;
     }
     s->u.handle = h;
+    s->read_only = !(flags & (IO_MODE_WRITE | IO_MODE_APPEND));
     return s;
+}
+
+const char *io_platform_save_target(const char *path, char *buf, size_t cap)
+{
+    (void)buf;
+    (void)cap;
+    return path;
+}
+
+void io_platform_copy_mode(IoStream *s, const char *like)
+{
+    (void)s;
+    (void)like;
+}
+
+unsigned long long io_platform_unique(void)
+{
+    static volatile LONG64 counter;
+    unsigned long long n = (unsigned long long)InterlockedIncrement64(&counter);
+    return ((unsigned long long)GetCurrentProcessId() << 32) ^ n;
+}
+
+void io_platform_clean_stale_temps(const char *path)
+{
+    (void)path; /* not done here: a temporary left by a save that died stays (docs/SUSPEITAS.md) */
+}
+
+int io_platform_last_stale_scan(void)
+{
+    return 0;
 }
 
 bool io_platform_replace_file(const char *from, const char *to)
 {
     wchar_t wfrom[PATH_CAP], wto[PATH_CAP];
-    if (!win32_widen(from, wfrom, PATH_CAP) || !win32_widen(to, wto, PATH_CAP))
+    if (!win32_widen_path(from, wfrom, PATH_CAP) || !win32_widen_path(to, wto, PATH_CAP))
         return false;
     if (!MoveFileExW(wfrom, wto, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return win32_error("cannot rename", from);
@@ -153,5 +196,5 @@ bool io_platform_replace_file(const char *from, const char *to)
 bool io_platform_remove_file(const char *path)
 {
     wchar_t wide[PATH_CAP];
-    return win32_widen(path, wide, PATH_CAP) && DeleteFileW(wide);
+    return win32_widen_path(path, wide, PATH_CAP) && DeleteFileW(wide);
 }

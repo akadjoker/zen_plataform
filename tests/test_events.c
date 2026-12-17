@@ -4,6 +4,7 @@
  */
 #include "platform.h"
 #include "backend_fake.h"
+#include "core_internal.h"
 #include "gamepad_internal.h"
 
 #include <stdio.h>
@@ -92,6 +93,334 @@ static void test_hook(PlatformWindow *w)
     window_begin_frame(w);
 }
 
+/* More events in one frame than the frame list holds (a slow frame, a fast mouse, a window being dragged): what
+   only says "it is now here" is merged, and a key or a button is never lost for the sake of pointer motion. */
+/* A storm of captured-mouse moves: the moves that are merged or dropped keep their relative motion, so the
+   dx/dy read from the events add up to everything that was pushed. */
+static void test_event_storm_deltas(PlatformWindow *w)
+{
+    window_begin_frame(w);
+    while (poll_event(w, &(Event){0}))
+    {
+    }
+    const int moves = 4 * FRAME_EVENT_MAX;
+    for (int i = 0; i < moves; i++)
+    {
+        Event m = {.type = EVENT_MOUSE_MOVE};
+        m.data.mouse.x = i;
+        m.data.mouse.dx = 1;
+        m.data.mouse.dy = -2;
+        core_push_event(&w->core, &m);
+        if (i % 8 == 0)
+        {
+            Event k = {.type = EVENT_KEY};
+            k.data.key.key = KEY_A;
+            k.data.key.down = (i % 16) == 0;
+            core_push_event(&w->core, &k);
+        }
+    }
+    int dx = 0, dy = 0;
+    Event e;
+    while (poll_event(w, &e))
+        if (e.type == EVENT_MOUSE_MOVE)
+        {
+            dx += e.data.mouse.dx;
+            dy += e.data.mouse.dy;
+        }
+    CHECK(dx == moves);
+    CHECK(dy == -2 * moves);
+}
+
+static void push_move(PlatformWindow *w, int x, int y)
+{
+    Event m = {.type = EVENT_MOUSE_MOVE};
+    m.data.mouse.x = x;
+    m.data.mouse.y = y;
+    core_push_event(&w->core, &m);
+}
+
+static void push_button(PlatformWindow *w, int button, bool down)
+{
+    Event b = {.type = EVENT_MOUSE_BUTTON};
+    b.data.mouse.button = button;
+    b.data.mouse.down = down;
+    core_push_event(&w->core, &b);
+}
+
+/* A press, a drag, a release and the pointer moving on, all in one frame that holds more than the list does: the
+   events still come in the order they happened, so the release is never ahead of a move that came before it, nor
+   behind one that came after, and none of the buttons is lost. */
+static void test_button_order_in_full_list(PlatformWindow *w)
+{
+    window_begin_frame(w);
+    while (poll_event(w, &(Event){0}))
+    {
+    }
+    push_move(w, 100, 80);
+    push_button(w, MOUSE_LEFT, true);
+    for (int i = 0; i < 3 * FRAME_EVENT_MAX; i++)
+        push_move(w, 20 + (i * 7) % 250, 20 + (i * 3) % 150);
+    push_move(w, 111, 77);
+    push_button(w, MOUSE_LEFT, false);
+    push_move(w, 222, 133);
+    push_move(w, 233, 144);
+
+    Event e;
+    int n = 0, down = -1, up = -1, last_before = -1, first_after = -1, last_move = -1;
+    Event list[FRAME_EVENT_MAX];
+    while (poll_event(w, &e) && n < FRAME_EVENT_MAX)
+        list[n++] = e;
+    for (int i = 0; i < n; i++)
+    {
+        if (list[i].type == EVENT_MOUSE_BUTTON)
+        {
+            if (list[i].data.mouse.down && down < 0)
+                down = i;
+            if (!list[i].data.mouse.down && up < 0)
+                up = i;
+        }
+    }
+    for (int i = 0; i < n; i++)
+        if (list[i].type == EVENT_MOUSE_MOVE)
+        {
+            last_move = i;
+            if (up >= 0 && i < up)
+                last_before = i;
+            else if (up >= 0 && first_after < 0)
+                first_after = i;
+        }
+    CHECK(down >= 0); /* the press is not pushed out by the moves */
+    CHECK(up > down);
+    CHECK(last_before > down && list[last_before].data.mouse.x == 111 && list[last_before].data.mouse.y == 77);
+    CHECK(first_after > up);
+    CHECK(last_move == n - 1 && list[last_move].data.mouse.x == 233 && list[last_move].data.mouse.y == 144);
+    CHECK(mouse_x(w) == 233 && mouse_y(w) == 144);
+}
+
+/* The focus going away lets go of what is held, in the stream too (not only in the polled state), once; the
+   release the system sends later for the same press is not a second one. */
+static void test_focus_loss_releases(PlatformWindow *w)
+{
+    window_begin_frame(w);
+    while (poll_event(w, &(Event){0}))
+    {
+    }
+    touch_set_mouse_emulation(w, true);
+    fake_mouse_move(w, 40, 50);
+    fake_mouse_button(w, MOUSE_LEFT, true);
+    fake_mouse_button(w, MOUSE_RIGHT, true);
+    window_begin_frame(w);
+    CHECK(mouse_button_down(w, MOUSE_LEFT) && mouse_button_down(w, MOUSE_RIGHT));
+    while (poll_event(w, &(Event){0}))
+    {
+    }
+
+    Event lost = {.type = EVENT_WINDOW_FOCUS};
+    lost.data.focus.gained = false;
+    fake_inject_event(w, &lost);
+    window_begin_frame(w);
+    CHECK(!mouse_button_down(w, MOUSE_LEFT) && !mouse_button_down(w, MOUSE_RIGHT));
+    Event e;
+    int releases = 0, focus_at = -1, last_release = -1, touch_up = 0, i = 0;
+    while (poll_event(w, &e))
+    {
+        if (e.type == EVENT_MOUSE_BUTTON && !e.data.mouse.down)
+        {
+            releases++;
+            last_release = i;
+            CHECK(e.data.mouse.x == 40 && e.data.mouse.y == 50);
+        }
+        if (e.type == EVENT_WINDOW_FOCUS)
+            focus_at = i;
+        if (e.type == EVENT_TOUCH && e.data.touch.phase == TOUCH_UP)
+            touch_up++;
+        i++;
+    }
+    CHECK(releases == 2);
+    CHECK(focus_at > last_release && last_release >= 0); /* the releases come before the loss */
+    CHECK(touch_up == 1); /* the finger the left button was standing for lifted too */
+
+    /* the system's own release, late, for a press that was already let go of */
+    fake_mouse_button(w, MOUSE_LEFT, false);
+    window_begin_frame(w);
+    CHECK(!poll_event(w, &e));
+
+    /* the next click is a whole click again, a finger included */
+    Event back = {.type = EVENT_WINDOW_FOCUS};
+    back.data.focus.gained = true;
+    fake_inject_event(w, &back);
+    fake_mouse_button(w, MOUSE_LEFT, true);
+    window_begin_frame(w);
+    int touch_down = 0;
+    while (poll_event(w, &e))
+        if (e.type == EVENT_TOUCH && e.data.touch.phase == TOUCH_DOWN)
+            touch_down++;
+    CHECK(touch_down == 1);
+    CHECK(mouse_button_down(w, MOUSE_LEFT));
+    fake_mouse_button(w, MOUSE_LEFT, false);
+    window_begin_frame(w);
+    CHECK(!mouse_button_down(w, MOUSE_LEFT));
+    touch_set_mouse_emulation(w, false);
+}
+
+/* A click whose press and release both arrive before the frame begins is still a click for a program that reads
+   the state once a frame: down (and pressed) in this frame, released in the next. */
+static void test_click_in_one_frame(PlatformWindow *w)
+{
+    window_begin_frame(w);
+    fake_mouse_button(w, MOUSE_LEFT, true);
+    fake_mouse_button(w, MOUSE_LEFT, false);
+    window_begin_frame(w);
+    CHECK(mouse_button_pressed(w, MOUSE_LEFT) && mouse_button_down(w, MOUSE_LEFT) && !mouse_button_released(w, MOUSE_LEFT));
+    int presses = 0, releases = 0;
+    Event e;
+    while (poll_event(w, &e))
+        if (e.type == EVENT_MOUSE_BUTTON)
+        {
+            if (e.data.mouse.down)
+                presses++;
+            else
+                releases++;
+        }
+    CHECK(presses == 1 && releases == 1); /* the events keep their own order and number */
+    window_begin_frame(w);
+    CHECK(!mouse_button_down(w, MOUSE_LEFT) && mouse_button_released(w, MOUSE_LEFT) && !mouse_button_pressed(w, MOUSE_LEFT));
+    window_begin_frame(w);
+    CHECK(!mouse_button_down(w, MOUSE_LEFT) && !mouse_button_released(w, MOUSE_LEFT));
+
+    /* a click made of frames of its own is not delayed */
+    fake_mouse_button(w, MOUSE_RIGHT, true);
+    window_begin_frame(w);
+    CHECK(mouse_button_pressed(w, MOUSE_RIGHT));
+    fake_mouse_button(w, MOUSE_RIGHT, false);
+    window_begin_frame(w);
+    CHECK(!mouse_button_down(w, MOUSE_RIGHT) && mouse_button_released(w, MOUSE_RIGHT));
+
+    /* press, release, press again in one frame: it is one click, still held, and the release that follows lets go */
+    fake_mouse_button(w, MOUSE_MIDDLE, true);
+    fake_mouse_button(w, MOUSE_MIDDLE, false);
+    fake_mouse_button(w, MOUSE_MIDDLE, true);
+    window_begin_frame(w);
+    CHECK(mouse_button_down(w, MOUSE_MIDDLE));
+    fake_mouse_button(w, MOUSE_MIDDLE, false);
+    window_begin_frame(w);
+    CHECK(mouse_button_released(w, MOUSE_MIDDLE) && !mouse_button_down(w, MOUSE_MIDDLE));
+}
+
+static void test_event_storm(PlatformWindow *w)
+{
+    window_begin_frame(w);
+    while (poll_event(w, &(Event){0}))
+    {
+    }
+    for (int i = 0; i < 3 * FRAME_EVENT_MAX; i++)
+    {
+        Event m = {.type = EVENT_MOUSE_MOVE};
+        m.data.mouse.x = i;
+        m.data.mouse.y = i + 1;
+        core_push_event(&w->core, &m);
+        if (i % 3 == 0)
+        {
+            Event r = {.type = EVENT_WINDOW_RESIZE};
+            r.data.resize.w = 300 + i;
+            r.data.resize.h = 200;
+            core_push_event(&w->core, &r);
+            Event f = {.type = EVENT_WINDOW_FB_RESIZE};
+            f.data.resize.w = 300 + i;
+            f.data.resize.h = 200;
+            core_push_event(&w->core, &f);
+        }
+    }
+    Event k = {.type = EVENT_KEY};
+    k.data.key.key = KEY_Q;
+    k.data.key.down = true;
+    core_push_event(&w->core, &k);
+    Event c = {.type = EVENT_CHAR};
+    c.data.codepoint = 'q';
+    core_push_event(&w->core, &c);
+    Event b = {.type = EVENT_MOUSE_BUTTON};
+    b.data.mouse.button = MOUSE_LEFT;
+    b.data.mouse.down = true;
+    core_push_event(&w->core, &b);
+    Event last_resize = {.type = EVENT_WINDOW_RESIZE};
+    last_resize.data.resize.w = 1999;
+    last_resize.data.resize.h = 777;
+    core_push_event(&w->core, &last_resize);
+    Event last_fb = {.type = EVENT_WINDOW_FB_RESIZE};
+    last_fb.data.resize.w = 1999;
+    last_fb.data.resize.h = 777;
+    core_push_event(&w->core, &last_fb);
+    Event last_move = {.type = EVENT_MOUSE_MOVE};
+    last_move.data.mouse.x = 4242;
+    last_move.data.mouse.y = 4243;
+    core_push_event(&w->core, &last_move);
+
+    int keys = 0, chars = 0, buttons = 0, total = 0;
+    int resize_w = -1, resize_h = -1, fb_w = -1, move_x = -1, move_y = -1;
+    EventType order[4];
+    int ordered = 0;
+    Event e;
+    while (poll_event(w, &e))
+    {
+        total++;
+        if (e.type == EVENT_KEY && e.data.key.key == KEY_Q && e.data.key.down)
+        {
+            keys++;
+            if (ordered < 4)
+                order[ordered++] = e.type;
+        }
+        else if (e.type == EVENT_CHAR && e.data.codepoint == 'q')
+        {
+            chars++;
+            if (ordered < 4)
+                order[ordered++] = e.type;
+        }
+        else if (e.type == EVENT_MOUSE_BUTTON && e.data.mouse.down)
+        {
+            buttons++;
+            if (ordered < 4)
+                order[ordered++] = e.type;
+        }
+        else if (e.type == EVENT_WINDOW_RESIZE)
+        {
+            resize_w = e.data.resize.w;
+            resize_h = e.data.resize.h;
+        }
+        else if (e.type == EVENT_WINDOW_FB_RESIZE)
+            fb_w = e.data.resize.w;
+        else if (e.type == EVENT_MOUSE_MOVE)
+        {
+            move_x = e.data.mouse.x;
+            move_y = e.data.mouse.y;
+        }
+    }
+    CHECK(total <= FRAME_EVENT_MAX);
+    CHECK(keys == 1);
+    CHECK(chars == 1);
+    CHECK(buttons == 1);
+    CHECK(ordered == 3 && order[0] == EVENT_KEY && order[1] == EVENT_CHAR && order[2] == EVENT_MOUSE_BUTTON);
+    CHECK(resize_w == 1999 && resize_h == 777);
+    CHECK(fb_w == 1999);
+    CHECK(move_x == 4242 && move_y == 4243);
+    /* the polled state never depended on the list */
+    int mx = 0, my = 0;
+    mouse_position(w, &mx, &my);
+    CHECK(mx == 4242 && my == 4243);
+    CHECK(key_down(w, KEY_Q));
+    CHECK(mouse_button_down(w, MOUSE_LEFT));
+
+    Event up = {.type = EVENT_KEY};
+    up.data.key.key = KEY_Q;
+    core_push_event(&w->core, &up);
+    Event bup = {.type = EVENT_MOUSE_BUTTON};
+    bup.data.mouse.button = MOUSE_LEFT;
+    core_push_event(&w->core, &bup);
+    window_begin_frame(w);
+    while (char_get_pressed(w))
+    {
+    }
+}
+
 static void test_text_event(PlatformWindow *w)
 {
     window_begin_frame(w);
@@ -116,6 +445,90 @@ static void test_text_event(PlatformWindow *w)
     CHECK(char_get_pressed(w) == 0xE9);
     CHECK(char_get_pressed(w) == 0x4E2D);
     CHECK(char_get_pressed(w) == 0);
+}
+
+/* The text rule: a key pressed while Ctrl or Super is held is a shortcut and types nothing; Shift and AltGr (Ctrl and Alt
+   together on Windows and the web) still type; the clipboard shortcuts of old arrive as the key and its modifier. */
+static void drain_events(PlatformWindow *w, int *chars, uint32_t *first, int *key_mods)
+{
+    Event e;
+    *chars = 0;
+    *key_mods = -1;
+    window_begin_frame(w);
+    while (poll_event(w, &e))
+    {
+        if (e.type == EVENT_CHAR && (*chars)++ == 0)
+            *first = e.data.codepoint;
+        else if (e.type == EVENT_KEY && e.data.key.down && e.data.key.key != KEY_LEFT_CONTROL &&
+                 e.data.key.key != KEY_LEFT_SHIFT && e.data.key.key != KEY_LEFT_ALT && e.data.key.key != KEY_LEFT_SUPER)
+            *key_mods = e.data.key.mods;
+    }
+}
+
+static void test_text_rule(PlatformWindow *w)
+{
+    static const struct
+    {
+        const char *name;
+        int held[2];
+        int key;
+        uint32_t cp;
+        int want_chars, want_mods;
+    } cases[] = {
+        {"a", {0, 0}, KEY_A, 'a', 1, 0},
+        {"Shift+a", {KEY_LEFT_SHIFT, 0}, KEY_A, 'A', 1, KEYMOD_SHIFT},
+        {"Ctrl+a", {KEY_LEFT_CONTROL, 0}, KEY_A, 'a', 0, KEYMOD_CTRL},
+        {"Ctrl+1", {KEY_LEFT_CONTROL, 0}, KEY_ZERO + 1, '1', 0, KEYMOD_CTRL},
+        {"Ctrl+space", {KEY_LEFT_CONTROL, 0}, KEY_SPACE, ' ', 0, KEYMOD_CTRL},
+        {"Ctrl+Shift+v", {KEY_LEFT_CONTROL, KEY_LEFT_SHIFT}, KEY_V, 'V', 0, KEYMOD_CTRL | KEYMOD_SHIFT},
+        {"Super+a", {KEY_LEFT_SUPER, 0}, KEY_A, 'a', 0, KEYMOD_SUPER},
+        {"Alt+a", {KEY_LEFT_ALT, 0}, KEY_A, 'a', 1, KEYMOD_ALT},
+        {"AltGr+q (Ctrl+Alt)", {KEY_LEFT_CONTROL, KEY_LEFT_ALT}, KEY_Q, '@', 1, KEYMOD_CTRL | KEYMOD_ALT},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+        window_begin_frame(w);
+        for (int h = 0; h < 2; h++)
+            if (cases[i].held[h])
+                fake_key(w, cases[i].held[h], true, false);
+        fake_key_text(w, cases[i].key, cases[i].cp);
+        int chars, mods;
+        uint32_t first = 0;
+        drain_events(w, &chars, &first, &mods);
+        if (chars != cases[i].want_chars)
+            printf("  %s typed %d characters, wanted %d\n", cases[i].name, chars, cases[i].want_chars);
+        CHECK(chars == cases[i].want_chars);
+        CHECK(chars == 0 || first == cases[i].cp);
+        CHECK(mods == cases[i].want_mods);
+        fake_key(w, cases[i].key, false, false);
+        for (int h = 1; h >= 0; h--)
+            if (cases[i].held[h])
+                fake_key(w, cases[i].held[h], false, false);
+        drain_events(w, &chars, &first, &mods);
+    }
+}
+
+static void test_clipboard_shortcut_keys(PlatformWindow *w)
+{
+    static const struct
+    {
+        int held, key, mods;
+    } k[] = {{KEY_LEFT_SHIFT, KEY_INSERT, KEYMOD_SHIFT}, {KEY_LEFT_CONTROL, KEY_INSERT, KEYMOD_CTRL},
+             {KEY_LEFT_SHIFT, KEY_DELETE, KEYMOD_SHIFT}};
+    for (size_t i = 0; i < 3; i++)
+    {
+        window_begin_frame(w);
+        fake_key(w, k[i].held, true, false);
+        fake_key(w, k[i].key, true, false);
+        int chars, mods;
+        uint32_t first;
+        drain_events(w, &chars, &first, &mods);
+        CHECK(mods == k[i].mods);
+        CHECK(chars == 0);
+        fake_key(w, k[i].key, false, false);
+        fake_key(w, k[i].held, false, false);
+        drain_events(w, &chars, &first, &mods);
+    }
 }
 
 static void test_lock_mods(PlatformWindow *w)
@@ -453,6 +866,99 @@ static void test_window_features(void)
     window_destroy(w);
 }
 
+/* ---- what a script's events carry: the same fields the X11 backend fills from the server's state ---- */
+
+static int frame_events(PlatformWindow *w, Event *out, int cap)
+{
+    window_begin_frame(w);
+    int n = 0;
+    Event e;
+    while (poll_event(w, &e))
+        if (n < cap)
+            out[n++] = e;
+    return n;
+}
+
+static void test_fake_fidelity(PlatformWindow *w)
+{
+    Event ev[16];
+    frame_events(w, ev, 16);
+    int px, py;
+
+    /* a click after a move is at the pointer (it was at 0, 0 whatever the pointer was) */
+    fake_mouse_move(w, 10, 20);
+    fake_mouse_button(w, MOUSE_LEFT, true);
+    fake_mouse_button(w, MOUSE_LEFT, false);
+    int n = frame_events(w, ev, 16);
+    CHECK(n == 3 && ev[1].type == EVENT_MOUSE_BUTTON && ev[2].type == EVENT_MOUSE_BUTTON);
+    CHECK(ev[1].data.mouse.x == 10 && ev[1].data.mouse.y == 20 && ev[2].data.mouse.x == 10 && ev[2].data.mouse.y == 20);
+    fake_mouse_move(w, 30, 40); /* and it follows the pointer */
+    fake_mouse_button(w, MOUSE_LEFT, true);
+    fake_mouse_move(w, 31, 41);
+    fake_mouse_button(w, MOUSE_LEFT, false);
+    n = frame_events(w, ev, 16);
+    CHECK(n == 4 && ev[1].data.mouse.x == 30 && ev[1].data.mouse.y == 40 && ev[3].data.mouse.x == 31 && ev[3].data.mouse.y == 41);
+
+    /* a click at a place: the pointer goes there (one move), and a second click there adds none */
+    fake_mouse_button_at(w, 50, 60, MOUSE_RIGHT, true);
+    fake_mouse_button_at(w, 50, 60, MOUSE_RIGHT, false);
+    n = frame_events(w, ev, 16);
+    CHECK(n == 3);
+    CHECK(ev[0].type == EVENT_MOUSE_MOVE && ev[0].data.mouse.x == 50 && ev[0].data.mouse.y == 60);
+    CHECK(ev[1].type == EVENT_MOUSE_BUTTON && ev[1].data.mouse.down && ev[1].data.mouse.button == MOUSE_RIGHT);
+    CHECK(ev[1].data.mouse.x == 50 && ev[1].data.mouse.y == 60);
+    CHECK(ev[2].type == EVENT_MOUSE_BUTTON && !ev[2].data.mouse.down && ev[2].data.mouse.x == 50 && ev[2].data.mouse.y == 60);
+    mouse_position(w, &px, &py);
+    CHECK(px == 50 && py == 60);
+
+    /* keys: the modifiers held before the key, a scancode */
+    fake_key(w, KEY_LEFT_CONTROL, true, false);
+    fake_key(w, KEY_LEFT_SHIFT, true, false);
+    fake_key(w, KEY_C, true, false);
+    fake_key(w, KEY_C, false, false);
+    fake_key(w, KEY_LEFT_SHIFT, false, false);
+    fake_key(w, KEY_LEFT_CONTROL, false, false);
+    n = frame_events(w, ev, 16);
+    CHECK(n == 6);
+    const int want[6] = {0, KEYMOD_CTRL, KEYMOD_CTRL | KEYMOD_SHIFT, KEYMOD_CTRL | KEYMOD_SHIFT, KEYMOD_CTRL | KEYMOD_SHIFT,
+                         KEYMOD_CTRL};
+    for (int i = 0; i < n && i < 6; i++)
+    {
+        CHECK(ev[i].type == EVENT_KEY && ev[i].data.key.mods == want[i]);
+        CHECK(ev[i].data.key.scancode != 0);
+    }
+    CHECK(key_mods(w) == 0);
+
+    /* a captured mouse: the step of each move; a free one carries none, as in X11 */
+    fake_mouse_move(w, 100, 100);
+    frame_events(w, ev, 16);
+    mouse_set_mode(w, MOUSE_MODE_CAPTURED);
+    fake_mouse_move(w, 110, 95);
+    fake_mouse_move(w, 112, 95);
+    n = frame_events(w, ev, 16);
+    CHECK(n == 2 && ev[0].data.mouse.dx == 10 && ev[0].data.mouse.dy == -5 && ev[1].data.mouse.dx == 2 && ev[1].data.mouse.dy == 0);
+    mouse_set_mode(w, MOUSE_MODE_NORMAL);
+    fake_mouse_move(w, 120, 95);
+    n = frame_events(w, ev, 16);
+    CHECK(n == 1 && ev[0].data.mouse.dx == 0 && ev[0].data.mouse.dy == 0);
+
+    /* a finger has pressure while it is down, as the backends report it */
+    fake_touch(w, 5, 1, 2, TOUCH_DOWN);
+    fake_touch(w, 5, 3, 4, TOUCH_MOVE);
+    fake_touch(w, 5, 3, 4, TOUCH_UP);
+    n = frame_events(w, ev, 16);
+    CHECK(n == 3 && ev[0].data.touch.pressure == 1.0f && ev[1].data.touch.pressure == 1.0f && ev[2].data.touch.pressure == 0.0f);
+
+    /* a resize is the window's size once it is delivered */
+    int ww = 0, hh = 0, fw = 0, fh = 0;
+    fake_resize(w, 640, 480);
+    fake_fb_resize(w, 1280, 960);
+    frame_events(w, ev, 16);
+    window_get_size(w, &ww, &hh);
+    window_get_framebuffer_size(w, &fw, &fh);
+    CHECK(ww == 640 && hh == 480 && fw == 1280 && fh == 960);
+}
+
 int main(void)
 {
     if (!platform_init())
@@ -462,12 +968,20 @@ int main(void)
     if (!w)
         return 1;
     test_hook(w);
+    test_event_storm(w);
+    test_event_storm_deltas(w);
+    test_button_order_in_full_list(w);
+    test_focus_loss_releases(w);
+    test_click_in_one_frame(w);
     test_text_event(w);
+    test_text_rule(w);
+    test_clipboard_shortcut_keys(w);
     test_lock_mods(w);
     test_capture(w);
     test_device_events(w);
     test_real_touch(w);
     test_text_input(w);
+    test_fake_fidelity(w);
     window_destroy(w);
     test_window_features();
     platform_shutdown();
