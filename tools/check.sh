@@ -5,8 +5,11 @@
 #   release  Release build, every test
 #   asan     Debug build with -DPLATFORM_SANITIZE=ON (ASan + UBSan; a UBSan report fails the test), every test
 #   tsan     ThreadSanitizer build, the tests that run threads (TSAN_TESTS below)
+#   wayland  the Wayland backend (-DPLATFORM_LINUX_BACKEND=wayland), Debug with ASan + UBSan, every test: the tests of the
+#            backend start a compositor of their own (tests/test_input_wayland.c) and no real display is touched. The
+#            clipboard test (a second client, hostile owners and readers) takes about a minute
 #   mingw    cross-compile for Windows with -Wall -Wextra, compile and link only (nothing is run: no wine here)
-# With no argument all four run, one after the other. Every test starts through tools/xvfb_run.sh (invisible Xvfb,
+# With no argument all five run, one after the other. Every test starts through tools/xvfb_run.sh (invisible Xvfb,
 # no Wayland, scratch settings) and the tests run one at a time. Each stage prints one line, PASS or FAIL with the
 # counts; the exit status is not zero if any stage failed. A stage whose tool is missing FAILs, it does not skip
 # itself: leave a stage out by naming the ones you want.
@@ -29,11 +32,11 @@ JOBS=${ZP_JOBS:-$(($(nproc) / 2 > 0 ? $(nproc) / 2 : 1))}
 TSAN_TESTS=${TSAN_TESTS:-'test_thread|test_io|test_crash|test_process|test_gl_worker_x11|test_x11_lifecycle|test_multiwindow_x11|test_wait_fake|test_wait_x11'}
 RUN=$ROOT/tools/xvfb_run.sh
 
-STAGES=${*:-release asan tsan mingw}
+STAGES=${*:-release asan tsan wayland mingw}
 for s in $STAGES; do
     case $s in
-        release|asan|tsan|mingw) ;;
-        *) echo "unknown stage '$s' (release asan tsan mingw)" >&2; exit 2 ;;
+        release|asan|tsan|wayland|mingw) ;;
+        *) echo "unknown stage '$s' (release asan tsan wayland mingw)" >&2; exit 2 ;;
     esac
 done
 
@@ -129,6 +132,7 @@ for s in $STAGES; do
         asan)    test_stage asan -DCMAKE_BUILD_TYPE=Debug -DPLATFORM_SANITIZE=ON ;;
         tsan)    test_stage tsan -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1 -fno-omit-frame-pointer" \
                      -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread ;;
+        wayland) test_stage wayland -DCMAKE_BUILD_TYPE=Debug -DPLATFORM_SANITIZE=ON -DPLATFORM_LINUX_BACKEND=wayland ;;
         mingw)   mingw_stage ;;
     esac
 done

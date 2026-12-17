@@ -196,8 +196,8 @@ dirigido que nao depende do sanitizador), o `key_mods` que ia ao servidor em cad
 - **Wayland: medido contra o GLFW e o SDL2 num compositor de teste (ronda 4), com o que isso nao diz.** `docs/COMPARACAO_CORE.md`, "Quarta ronda". O
   compositor e o de `tests/test_input_wayland.c` como programa proprio (`bench/compare/wl_compositor`, mais um `wl_output`), nao um compositor a serio: nao tem
   dispositivo de dados, buffers partilhados (o Mesa renderiza por software e passa pelo `wl_shm`) nem decoracoes; os tempos de um compositor real (que compoe e
-  pede frames) nao sao estes. As seccoes do X11 correm no Wayland contra ele (`tests/test_core_edge_wayland.c`); o clipboard do Wayland, o arrastar e largar e
-  as decoracoes do lado do compositor continuam sem teste de bordas. O backend Wayland so tem janelas `RENDER_GL` (`window_create` com `RENDER_PIXELS` falha:
+  pede frames) nao sao estes. As seccoes do X11 correm no Wayland contra ele (`tests/test_core_edge_wayland.c`); o clipboard do Wayland tem agora o seu teste
+  (ronda 6); o arrastar e largar e as decoracoes do lado do compositor continuam sem teste de bordas. O backend Wayland so tem janelas `RENDER_GL` (`window_create` com `RENDER_PIXELS` falha:
   "the Wayland backend has only RENDER_GL windows so far"), por isso as tabelas Wayland sao todas com GL. Mil `platform_init` / `platform_shutdown` demoram 17 s a 70 s
   (compilar o keymap do xkbcommon em cada um).
 - **Os fuzzers correram 10 minutos cada, com semente fixa, nao horas.** `fuzz_images` (PNG e BMP, e a copia do stb da zen_ui),
@@ -243,15 +243,7 @@ Corrigido, cada um com um teste que falhava antes e passa depois (o que so se le
 
 O que ficou por fazer ou so se leu:
 
-- **O Wayland nao tem clipboard nenhum.** `backend_clipboard_set/has/get` em `src/backend_wayland.c` so devolvem false e NULL (nao ha
-  `wl_data_device`): `clipboard_set` e `clipboard_get` nao fazem nada num Wayland nativo (um programa feito com o backend X11 funciona em XWayland). A
-  PRIMARY do Wayland foi a primeira parte do protocolo de seleccao a ser escrita; o `wl_data_device_manager` do CLIPBOARD usa o mesmo
-  esquema (fonte, oferta, pipe) e podia reaproveitar `primary_write_all` e `primary_read`. Nao se fez: nao era o pedido.
-- **A PRIMARY do Wayland so correu contra o compositor de teste**, nao contra o GNOME, o KDE ou o wlroots. Duas coisas dependem do
-  compositor real: a seleccao so se aceita com o serial da ultima tecla ou botao desta janela (`g.serial`; `clipboard_set_primary` devolve
-  true mesmo se o compositor a ignorar, e a fonte recebe `cancelled`), e a seleccao dos outros so chega a uma janela com o foco do teclado.
-- **Nao ha aviso de que outro programa tomou a PRIMARY** (o X11 sabe pelo `SelectionClear`, o Wayland por `cancelled`, mas nenhum vira evento): uma GUI
-  que quisesse tirar o realce do texto selecionado nao sabe. Um `EVENT_` novo e barato; nao se acrescentou por ser mexer no enum dos eventos.
+- **A PRIMARY do Wayland so correu contra o compositor de teste**, nao contra o GNOME, o KDE ou o wlroots (o CLIPBOARD tambem: ver a ronda 6).
 - **Web, so Chrome.** O Firefox e o Safari nao se correram (o Firefox nao fala CDP). Lido, nao provado: que o `paste` chegue no mesmo tick do
   `keydown` (e o que o Chrome faz, e o que mantem a ordem; se outro browser o fizer mais tarde a tecla fica presa ate ao fim do tick e sai sem o
   texto, sem pior do que antes), que o Firefox dispare `copy` sem selecao, e que o Safari deixe o `execCommand("copy")` da pagina fora de um
@@ -273,3 +265,85 @@ O que ficou por fazer ou so se leu:
   abrir o metodo de entrada: tecla simples 362343 e 362593 instrucoes (antes) contra 362620 e 362593 (depois), ruido entre corridas do mesmo
   binario de 1700; Ctrl+tecla 364936 contra 329746 (menos: ja nao chama `Xutf8LookupString`); movimento 209711 contra 209711 e 209738. Wayland, web e
   Win32 nao se mediram (um teste de mascara por tecla).
+
+## Clipboard do Wayland, selecao perdida, e o que a ronda 6 deixou escrito para depois (ramo core-round6)
+
+Fechado, com testes que nao existiam antes (a API e nova, por isso "falhava antes" e "nao compilava antes"):
+
+- **Wayland: `clipboard_set*`, `clipboard_get*`, `clipboard_has_data`, imagens PNG, listas de URI e tipos proprios** por `wl_data_device`
+  (`src/backend_wayland.c`, seccao "the selections"). Um so codigo serve o CLIPBOARD e a PRIMARY (`WSEL_CLIPBOARD`, `WSEL_PRIMARY`; so as
+  chamadas com nomes diferentes dos dois protocolos tem um envolucro `sel_*_proxy`). O que o protocolo permite, e o que acontece, esta
+  em `platform.h` ("Wayland (wl_data_device ...)"): a fonte e da ligacao e nao da janela (destruir a janela mantem o conteudo; sem janelas,
+  `platform_wait_events` serve-o); nao ha gestor de clipboard no protocolo, por isso o conteudo morre com o `platform_shutdown` ou com o
+  processo; a seleccao so se toma com o serial de um evento recente e a janela com o foco (sem eles o compositor ignora ou cancela, e a
+  chamada ja devolveu true); a dos outros so chega a quem tem o foco; o fim dos dados e o fecho do pipe (um dono que morre a meio deixa um
+  texto mais curto sem aviso; um PNG cortado nao descodifica).
+- **Escrita sem bloquear.** O que os outros leem de nos escreve-se do ciclo de eventos (`sel_send_service`, chamado na bomba e na espera)
+  em pipes nao bloqueantes, ate 16 leitores, prazo de 10 s mais 4 ms por KB, sem SIGPIPE; a espera acorda por POLLOUT e pelo prazo.
+  Antes (PRIMARY da ronda 5) a escrita corria dentro do `send` e um leitor que nao lia segurava o programa ate 10 s. Provado: um leitor
+  que segura o pipe com 100 KB por ler durante 13 s (6065 frames, a mais lenta 5,8 ms; o nosso lado fechou aos 10,41 s) e um que fecha
+  logo.
+- **Tipos**: texto sai como `text/plain;charset=utf-8`, `text/plain`, `UTF8_STRING`, `TEXT` e `STRING` (Latin-1, `?` para o que nao cabe);
+  entra o primeiro que o dono listar (`text/plain;charset=iso-8859-1` nao e texto). A PRIMARY passou a oferecer os mesmos nomes (antes so tres).
+- **`EVENT_SELECTION_LOST` e `clipboard_owns(SelectionKind)`**: X11 (`SelectionClear` que apanha entradas que ainda serviamos: o `clipboard_set(NULL)`
+  proprio e o clear velho nao contam), Wayland (`cancelled` da fonte que ainda e a nossa) e o fake (`fake_selection_taken`). Cada janela recebe
+  o evento uma vez, na frame seguinte a perda; uma janela criada depois nao o recebe. Win32, Android e web: nunca se levanta e `clipboard_owns` da
+  false (o Windows tem `WM_DESTROYCLIPBOARD`, nao se escreveu: sem Windows).
+- Testes: `tests/test_clipboard_wayland.c` (compositor de teste com o `wl_data_device_manager` a reenviar a seleccao entre clientes, e um segundo
+  cliente em `tests/wl_peer.h` que faz de outro programa, com dono hostil: um byte por 200 ms, fecha a meio, segura o pipe, morre a meio; e
+  leitor hostil: nao le, fecha logo); `test_clipboard_wayland_nodata` (sem gestor); `tests/test_clipboard_x11.c` (`test_selection_lost`, com clientes
+  forkados); `tests/test_events.c` (`test_selection_lost`, fake); o alvo do fuzz do Wayland (`fuzz_wayland`) ganhou os dois lados da seleccao (um dono
+  hostil com qualquer lista de tipos e qualquer resposta, a fonte do programa lida e cancelada, e as chamadas `clipboard_*` do programa) e quatro
+  entradas no corpus. `tools/check.sh` tem agora a etapa `wayland` (a compilacao Wayland com ASan e UBSan, todos os testes).
+- Um defeito achado pelo ASan no codigo novo durante a escrita dos testes: `memcpy` de um ponteiro nulo na conversao para Latin-1.
+
+O que ficou por provar ou por fazer:
+
+- **Nada disto correu num compositor real** (GNOME, KDE, wlroots): so o compositor de teste, que imita a regra do serial e do foco
+  (`S.d_reject`: 1 ignora, 2 cancela a fonte, como o Mutter e o wlroots fazem, lido e nao visto). O que o Mutter, o KWin e o wlroots fazem
+  com um serial velho, com um serial de `enter` do teclado ou sem foco nao esta verificado; `g.serial` e o ultimo serial de tecla, botao ou
+  foco. Um compositor que ignora o pedido em silencio deixa `clipboard_owns` a true.
+- **O fuzz do Wayland correu como regressao** (o corpus, mais 150 entradas aleatorias com as operacoes da seleccao carregadas, sob ASan e UBSan, sem
+  achados), **nao como libFuzzer** nem durante minutos: `tools/fuzz.sh fuzz_wayland` esta pronto e nao se correu nesta ronda.
+- **TSan**: o codigo novo da biblioteca corre so no fio principal; os fios sao do teste (o compositor e o cliente par), que partilham campos sem
+  trava (`S.d_sets` e outros, como os testes antigos). A etapa `tsan` do `check.sh` nao inclui a compilacao Wayland e nao se correu em cima dela.
+- **Custo.** `window_begin_frame` ganhou uma comparacao por frame (o contador de perdas): com um contador por `ptrace` a passo, uma frame do fake com
+  um movimento do rato custou 537, 549 e 541 instrucoes antes (o mesmo binario varia 12 entre corridas) e 555, 558 e 560 depois (cerca de mais 10 a 20 por uma comparacao
+  de tres instrucoes: nao se separou do ruido, e o custo de nao haver outra forma de entregar o evento na mesma frame da perda). A bomba do Wayland ganhou um
+  ramo (`g.send_n`) e a espera um bloco que so corre com leitores em curso; o X11 nao mudou no caminho dos eventos (so o `SelectionClear`). Nao se mediram
+  as do Wayland.
+- **Mais de 16 leitores ao mesmo tempo**: o 17.o recebe o fim do pipe logo (`WSEL_SEND_MAX`); sem teste.
+
+### Para a proxima vez (escrito por leitura do codigo, nada disto se comecou)
+
+- **Wayland: metodo de entrada (`zwp_text_input_v3`).** O que existe: teclas mortas e compose por `xkbcommon-compose` (`key_text` em
+  `src/backend_wayland.c`), provado por `test_compose` em `tests/test_input_wayland.c` (acento agudo + a da um so `a` com acento; corre porque
+  `/usr/share/X11/locale/en_US.UTF-8/Compose` existe). Falta tudo o resto: `backend_set_text_input` e `backend_set_text_input_rect` sao corpos vazios,
+  nao ha `text_input_manager` no registo nem em `cmake/wayland.cmake` (o XML esta em `wayland-protocols/unstable/text-input/text-input-unstable-v3.xml`),
+  por isso nao ha pre-edicao (`EVENT_TEXT_EDIT`) nem commit de um metodo de entrada. O X11 serve de modelo: `Preedit` (`src/preedit.c`,
+  `preedit_draw`) e `b->preedit_dirty` levantam um `EVENT_TEXT_EDIT` no fim da bomba, e o texto confirmado chega por `core_push_char`.
+  Tamanho: o cliente (um `zwp_text_input_v3` por assento; `enable` e `set_cursor_rectangle` + `commit` ao ganhar o foco e quando a aplicacao chama
+  `window_text_input_start` ou muda o rectangulo; `preedit_string`, `commit_string`, `delete_surrounding_text` aplicados no `done`, com a regra do
+  contador de `commit`) sao 250 a 350 linhas; o teste pede ao compositor de teste um `zwp_text_input_manager_v3` e um "metodo de entrada" que
+  manda os eventos (mais 150 linhas), com os casos do enunciado: pre-edicao mostrada e trocada, commit, apagar em volta, foco perdido com
+  pre-edicao pendente (o protocolo manda `disable` e o cliente tem de limpar a composicao), o cliente destruido a meio. Meio IME e pior do que nenhum:
+  se se fizer, que seja tudo.
+- **Wayland: janelas `RENDER_PIXELS`.** `backend_create` recusa-as (`"the Wayland backend has only RENDER_GL windows so far"`),
+  `backend_lock_pixels` devolve false e `backend_present_pixels` nao faz nada. O que existe para reaproveitar: `shm_buffer()` (um `memfd`, um
+  `wl_shm_pool`, um `wl_buffer` ARGB8888 por chamada; as decoracoes desenham-se assim), o ciclo de frame da janela (`frame_cb`, `FRAME_WAIT_MS`,
+  `backend_swap`) e o `apply_size`/escala. Falta: dois `wl_buffer` por janela num so `memfd` mapeado (`mmap`) com o `Framebuffer` a apontar para o
+  que esta livre (`wl_buffer.release` diz quando), `backend_lock_pixels` entregar o livre (redimensionado quando a janela mudou), `backend_present_pixels`
+  fazer `attach`, `damage_buffer` e `commit` (com `wl_surface_set_buffer_scale` para a escala), recriar os buffers ao mudar o tamanho ou a escala, e nao
+  haver contexto EGL nem `wl_egl_window` (`create_shell` e `destroy_shell` partilham o resto). O compositor de teste ja aceita `wl_shm` (guarda o
+  primeiro pixel do buffer de uma superficie), faltaria ler o buffer inteiro para verificar o desenho. Os testes de pixeis do X11
+  (`tests/test_x11_window.c`, `examples/pixtest.c`) portam-se com pouca mudanca. Tamanho: 200 a 300 linhas mais o teste.
+- **Web: o arrastar e a busca de ficheiros sem threads certas, e a colagem sem texto.** `pf_web_drop_*` (`src/backend_web.c`, o anel `g_drop_ring`) e o
+  JS de `web/pf_web.js` (`FS.mkdir('/drop')`, `FS.writeFile`) assumem um so fio: o MEMFS e por fio, e numa build com `-sPROXY_TO_PTHREAD` o
+  ficheiro escrito no fio do browser nao existe no fio do programa; o anel nao tem trava. Duas saidas: documentar o requisito de um so fio e falhar alto
+  (`platform_web_fetch_file` e o arrastar devolvem um erro e um `Module.onFileError` quando `emscripten_is_main_runtime_thread()` for falso), ou
+  mover o `FS.writeFile` para o fio do programa (`proxy_to_pthread` com `MAIN_THREAD_EM_ASM` ao contrario, ou `WORKERFS`/`PROXYFS`). O `paste` com imagens ou
+  ficheiros (o ouvinte de `paste` de `window`: so le `text/plain`; sem texto chama `_pf_web_paste(0, mac)` e o conteudo fica como estava) podia
+  levar `e.clipboardData.files` pelo mesmo caminho do arrastar (`/drop/...` e `EVENT_WINDOW_DROP`) e uma imagem PNG para o `clipboard_get_data(CLIPBOARD_PNG)`
+  (hoje o web guarda so texto em `clipboard_mem.h`). Nao havia `emcc` no PATH nesta ronda (`/media/projectos/projects/emsdk` existe e o Chrome esta em
+  `/usr/bin/google-chrome`): fazer `source emsdk_env.sh` e correr `tests/web/run_clip_web.js` com a pagina de `examples/clipboard_web.c` estendida.
+  Tamanho: meio dia por causa das tres builds (sem threads, `-pthread`, `PROXY_TO_PTHREAD`).

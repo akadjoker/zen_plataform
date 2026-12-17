@@ -628,6 +628,15 @@ static int held_mods(const bool *key)
     return mods;
 }
 
+/* Whether the queue leaves a composition open: the last edit in it decides. */
+static bool inject_composition_open(const PlatformWindow *w)
+{
+    for (int i = w->inject_n - 1; i >= 0; i--)
+        if (w->inject_q[i].type == EVENT_TEXT_EDIT)
+            return w->inject_q[i].data.edit.text[0] != '\0';
+    return false;
+}
+
 /* Queues the release of what the source that leaves holds, so nothing stays down that its owner can no longer lift. */
 static void release_held(PlatformWindow *w)
 {
@@ -691,7 +700,7 @@ static void inject_drain(PlatformWindow *w)
             e.data.mouse.x = s->mouse_x; /* where the pointer is by now, after the moves queued before this */
             e.data.mouse.y = s->mouse_y;
         }
-        else if (e.type == EVENT_CHAR && s->text_input_off)
+        else if ((e.type == EVENT_CHAR || e.type == EVENT_TEXT_EDIT) && s->text_input_off)
             continue;
         else if (e.type == EVENT_WINDOW_DROP)
         {
@@ -707,8 +716,14 @@ void window_set_input_source(PlatformWindow *w, InputSource source)
 {
     if (!w || (source != INPUT_SOURCE_SYSTEM && source != INPUT_SOURCE_MANUAL) || source == w->core.in.source)
         return;
+    bool composing = inject_composition_open(w);
     inject_clear(w); /* it was made for the source that leaves */
     release_held(w);
+    if (composing && !w->core.in.composition[0])
+    {
+        Event e = {.type = EVENT_TEXT_EDIT}; /* an empty text ends it */
+        inject_add(w, &e);
+    }
     w->core.in.source = source;
 }
 
@@ -819,6 +834,26 @@ bool window_inject_text(PlatformWindow *w, const char *utf8)
         inject_add(w, &e);
     }
     return true;
+}
+
+bool window_inject_text_edit(PlatformWindow *w, const char *utf8, int cursor)
+{
+    if (!w || !utf8 || w->core.in.source != INPUT_SOURCE_MANUAL || w->core.in.text_input_off)
+        return false;
+    size_t len = strlen(utf8);
+    if (len > 63 || cursor < 0 || (size_t)cursor > len)
+        return false;
+    uint32_t cp;
+    const unsigned char *s = (const unsigned char *)utf8;
+    for (const unsigned char *p = s; *p;)
+        if (!utf8_next(&p, &cp))
+            return false;
+    if ((s[cursor] & 0xC0) == 0x80) /* a caret inside a sequence, not between codepoints */
+        return false;
+    Event e = {.type = EVENT_TEXT_EDIT};
+    memcpy(e.data.edit.text, utf8, len + 1);
+    e.data.edit.cursor = cursor;
+    return inject(w, &e);
 }
 
 bool window_inject_drop(PlatformWindow *w, const char *const *paths, int count)
@@ -951,6 +986,10 @@ bool core_platform_ready(void)
     return g_ready;
 }
 
+/* the selection losses (see core_selection_lost): what a new window starts from */
+static unsigned g_sel_lost[2];  /* losses so far, per SelectionKind */
+static unsigned g_sel_lost_all; /* their sum: what a window compares with, one load per frame */
+
 PlatformWindow *window_create(const WindowConfig *cfg)
 {
     if (!cfg)
@@ -982,6 +1021,9 @@ PlatformWindow *window_create(const WindowConfig *cfg)
         w->cfg.monitor = under >= 0 ? under : MONITOR_CURRENT;
     }
     w->core.owner = w;
+    for (int k = 0; k < 2; k++)
+        w->core.in.sel_lost_seen[k] = g_sel_lost[k]; /* a loss from before the window existed is not its news */
+    w->core.in.sel_lost_total = g_sel_lost_all;
     gesture_state_init(&w->core.in.gesture);
     if (cfg->width > 0 && cfg->height > 0)
     {
@@ -1091,6 +1133,29 @@ static void device_events(Core *core)
     }
 }
 
+/* ---- the selection lost to another program (clipboard.c asks, the backends tell) ---- */
+
+void core_selection_lost(int which)
+{
+    if (which < 0 || which > 1)
+        return;
+    g_sel_lost[which]++;
+    g_sel_lost_all++;
+}
+
+static void selection_events(Core *core)
+{
+    InputState *s = &core->in;
+    for (int k = 0; k < 2; k++)
+        while (s->sel_lost_seen[k] != g_sel_lost[k])
+        {
+            s->sel_lost_seen[k]++;
+            Event e = {.type = EVENT_SELECTION_LOST};
+            e.data.selection.which = k;
+            core_push_event(core, &e);
+        }
+}
+
 void window_begin_frame(PlatformWindow *w)
 {
     if (!w)
@@ -1120,6 +1185,11 @@ void window_begin_frame(PlatformWindow *w)
     g_depth++;
     inject_drain(w);
     backend_pump_events(w->b, &w->core);
+    if (s->sel_lost_total != g_sel_lost_all)
+    {
+        selection_events(&w->core);
+        s->sel_lost_total = g_sel_lost_all;
+    }
 
     if (s->close_request)
     {

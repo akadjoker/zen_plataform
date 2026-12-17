@@ -104,6 +104,7 @@ static void test_system_default(void)
     CHECK(!window_inject_key(w, KEY_A, true, 0));
     CHECK(!window_inject_char(w, 'a'));
     CHECK(!window_inject_text(w, "abc"));
+    CHECK(!window_inject_text_edit(w, "a", 1));
     CHECK(!window_inject_drop(w, paths, 1));
     CHECK(!platform_wait_events(0.02)); /* nothing is waiting for a frame */
     frame(w, &f);
@@ -339,6 +340,135 @@ static void test_inject_keys_and_text(void)
     CHECK(!window_inject_key(w, KEY_MAX, true, 0) && !window_inject_key(w, 1 << 20, true, 0));
     CHECK(window_inject_key(w, KEY_MAX - 1, true, 0));
     window_inject_key(w, KEY_MAX - 1, false, 0);
+    window_destroy(w);
+}
+
+static void test_inject_text_edit(void)
+{
+    PlatformWindow *w = make();
+    Frame f;
+    window_set_input_source(w, INPUT_SOURCE_MANUAL);
+    frame(w, &f);
+
+    /* a composition goes with the rest, in order, and an empty one ends it before the commit */
+    CHECK(window_inject_key(w, KEY_A, true, 0));
+    CHECK(window_inject_text(w, "ab"));
+    CHECK(window_inject_text_edit(w, "ni", 2));
+    CHECK(window_inject_text_edit(w, "", 0));
+    CHECK(window_inject_text(w, "\xE6\x97\xA5\xE6\x9C\xAC"));
+    frame(w, &f);
+    CHECK(f.n == 7);
+    CHECK(f.e[0].type == EVENT_KEY);
+    CHECK(f.e[1].type == EVENT_CHAR && f.e[1].data.codepoint == 'a');
+    CHECK(f.e[2].type == EVENT_CHAR && f.e[2].data.codepoint == 'b');
+    CHECK(f.e[3].type == EVENT_TEXT_EDIT && strcmp(f.e[3].data.edit.text, "ni") == 0 && f.e[3].data.edit.cursor == 2);
+    CHECK(f.e[4].type == EVENT_TEXT_EDIT && f.e[4].data.edit.text[0] == 0 && f.e[4].data.edit.cursor == 0);
+    CHECK(f.e[5].type == EVENT_CHAR && f.e[5].data.codepoint == 0x65E5);
+    CHECK(f.e[6].type == EVENT_CHAR && f.e[6].data.codepoint == 0x672C);
+    CHECK(window_text_composition(w)[0] == 0);
+    CHECK(char_get_pressed(w) == 'a' && char_get_pressed(w) == 'b' && char_get_pressed(w) == 0x65E5 &&
+          char_get_pressed(w) == 0x672C && char_get_pressed(w) == 0);
+    window_inject_key(w, KEY_A, false, 0);
+    frame(w, &f);
+
+    /* the text and the cursor arrive intact, the cursor in bytes */
+    static const struct
+    {
+        const char *text;
+        int cursor;
+    } cases[] = {
+        {"", 0},
+        {"abc", 0},
+        {"abc", 3},
+        {"caf\xC3\xA9", 5},                          /* the caret after the two bytes of e-acute */
+        {"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", 6}, /* Japanese, the caret after the second */
+        {"\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD", 8},     /* an emoji and its skin-tone modifier */
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+        CHECK(window_inject_text_edit(w, cases[i].text, cases[i].cursor));
+        frame(w, &f);
+        CHECK(f.n == 1 && f.e[0].type == EVENT_TEXT_EDIT);
+        CHECK(strcmp(f.e[0].data.edit.text, cases[i].text) == 0 && f.e[0].data.edit.cursor == cases[i].cursor);
+        CHECK(strcmp(window_text_composition(w), cases[i].text) == 0);
+    }
+
+    /* 63 bytes fit, 64 do not */
+    char text[65];
+    memset(text, 'a', 64);
+    text[64] = 0;
+    CHECK(!window_inject_text_edit(w, text, 64) && !window_inject_text_edit(w, text, 63));
+    text[63] = 0;
+    CHECK(window_inject_text_edit(w, text, 63));
+    frame(w, &f);
+    CHECK(f.n == 1 && strcmp(f.e[0].data.edit.text, text) == 0 && f.e[0].data.edit.cursor == 63);
+
+    /* a caret may only sit between codepoints, and what is not text is refused as a whole */
+    frame(w, &f);
+    CHECK(!window_inject_text_edit(w, "caf\xC3\xA9", 4)); /* inside e-acute */
+    CHECK(!window_inject_text_edit(w, "\xE6\x97\xA5\xE6\x9C\xAC", 1));
+    CHECK(!window_inject_text_edit(w, "\xE6\x97\xA5\xE6\x9C\xAC", 4));
+    CHECK(!window_inject_text_edit(w, "abc", -1));
+    CHECK(!window_inject_text_edit(w, "abc", 4));
+    CHECK(!window_inject_text_edit(w, "", 1));
+    CHECK(!window_inject_text_edit(w, NULL, 0));
+    CHECK(!window_inject_text_edit(w, "ab\xFF", 2));
+    CHECK(!window_inject_text_edit(w, "\xE0\x80\xAF", 0));
+    CHECK(!window_inject_text_edit(w, "\xED\xA0\x80", 0));
+    CHECK(!window_inject_text_edit(w, "x\xE2\x82", 1));
+    CHECK(!window_inject_text_edit(w, "\x80", 0));
+    CHECK(!platform_wait_events(0.02));
+    frame(w, &f);
+    CHECK(f.n == 0 && strcmp(window_text_composition(w), text) == 0); /* nothing moved */
+
+    /* no text, no composition; and it comes back with the text */
+    window_text_input_stop(w);
+    CHECK(!window_inject_text_edit(w, "ni", 2));
+    CHECK(!window_inject_text_edit(w, "", 0));
+    frame(w, &f);
+    CHECK(f.n == 0 && window_text_composition(w)[0] == 0);
+    window_text_input_start(w);
+    CHECK(window_inject_text_edit(w, "ni", 2));
+    frame(w, &f);
+    CHECK(f.n == 1 && strcmp(window_text_composition(w), "ni") == 0);
+
+    /* stopped after the call, before the frame: the composition is not delivered */
+    CHECK(window_inject_text_edit(w, "ab", 2));
+    window_text_input_stop(w);
+    frame(w, &f);
+    CHECK(count(&f, EVENT_TEXT_EDIT) == 0 && window_text_composition(w)[0] == 0);
+    window_text_input_start(w);
+
+    /* the system's source takes no composition */
+    frame(w, &f);
+    window_set_input_source(w, INPUT_SOURCE_SYSTEM);
+    frame(w, &f);
+    CHECK(!window_inject_text_edit(w, "ni", 2));
+    CHECK(!window_inject_text_edit(w, "", 0));
+    CHECK(!platform_wait_events(0.02));
+    frame(w, &f);
+    CHECK(f.n == 0);
+    window_set_input_source(w, INPUT_SOURCE_MANUAL);
+    frame(w, &f);
+
+    /* a change of source ends a composition still in the queue */
+    CHECK(window_inject_text_edit(w, "ni", 2));
+    window_set_input_source(w, INPUT_SOURCE_SYSTEM);
+    CHECK(platform_wait_events(5.0));
+    frame(w, &f);
+    CHECK(f.n == 1 && f.e[0].type == EVENT_TEXT_EDIT && f.e[0].data.edit.text[0] == 0);
+    CHECK(window_text_composition(w)[0] == 0);
+
+    /* and one already delivered */
+    window_set_input_source(w, INPUT_SOURCE_MANUAL);
+    frame(w, &f);
+    CHECK(window_inject_text_edit(w, "ab", 2));
+    frame(w, &f);
+    CHECK(strcmp(window_text_composition(w), "ab") == 0);
+    window_set_input_source(w, INPUT_SOURCE_SYSTEM);
+    frame(w, &f);
+    CHECK(f.n == 1 && f.e[0].type == EVENT_TEXT_EDIT && f.e[0].data.edit.text[0] == 0);
+    CHECK(window_text_composition(w)[0] == 0);
     window_destroy(w);
 }
 
@@ -743,6 +873,7 @@ int main(void)
     test_manual_drops_the_system();
     test_inject_pointer_and_wheel();
     test_inject_keys_and_text();
+    test_inject_text_edit();
     test_inject_bad_arguments();
     test_inject_through_the_hook_and_emulation();
     test_window_events_pass();

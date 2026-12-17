@@ -303,6 +303,7 @@ window_inject_mouse_button(w, MOUSE_LEFT, true);   // at the pointer, after the 
 window_inject_mouse_button(w, MOUSE_LEFT, false);
 window_inject_key(w, KEY_S, true, KEYMOD_CTRL);    // a shortcut: the key with its modifiers, no text
 window_inject_text(w, "hello");                    // UTF-8, one EVENT_CHAR per codepoint
+window_inject_text_edit(w, "ni", 2);               // an input method composing: the text and the caret in bytes
 window_inject_wheel(w, 0, -1);
 const char *files[] = {"/tmp/a.png", "/tmp/b.png"};
 window_inject_drop(w, files, 2);                   // the paths are copied
@@ -465,7 +466,8 @@ tests/
   test_thread.c           threads, mutex, condition, timeout, detach
   test_dialog.c           zenity/kdialog/xdg-open arguments and answers, with stand-in programs
   test_clipboard.c        clipboard API, the primary selection and the PNG round trip (fake backend)
-  test_clipboard_x11.c    real X11 selections (CLIPBOARD and PRIMARY) against forked clients, INCR included
+  test_clipboard_x11.c    real X11 selections (CLIPBOARD and PRIMARY) against forked clients, INCR included, and the selection lost
+  test_clipboard_wayland.c  the Wayland CLIPBOARD against a second client (wl_peer.h) playing another program, hostile owners and readers
   test_web_keys.c         the web backend's key rules (clipboard keys, text with Ctrl or Meta) on the host
   tests/web/              the web clipboard and text keys in a real headless Chrome (run_clip_web.js, shell.html)
   test_multiwindow_x11.c  two windows on one X connection: events reach their own window

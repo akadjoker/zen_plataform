@@ -273,7 +273,7 @@ elseif(PLATFORM_BACKEND_COCOA AND NOT PLATFORM_USE_FAKE)
 elseif(UNIX AND NOT PLATFORM_USE_FAKE AND NOT APPLE)
     find_package(X11 REQUIRED)
     find_package(Threads REQUIRED)
-    target_link_libraries(platform PUBLIC X11 Xrandr GL ${CMAKE_DL_LIBS} Threads::Threads)
+    target_link_libraries(platform PUBLIC X11 Xrandr GL EGL ${CMAKE_DL_LIBS} Threads::Threads)
 endif()
 
 if(PLATFORM_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT ANDROID)

@@ -566,6 +566,29 @@ void *backend_primary_get(size_t *size)
     return copy;
 }
 
+bool backend_selection_owned(int which)
+{
+    if (which == SELECTION_CLIPBOARD)
+        return g_clipmem_count > 0;
+    return which == SELECTION_PRIMARY && g_fake_primary != NULL;
+}
+
+void fake_selection_taken(int which)
+{
+    if (which == SELECTION_CLIPBOARD && g_clipmem_count > 0)
+    {
+        clipmem_clear();
+        core_selection_lost(which);
+    }
+    else if (which == SELECTION_PRIMARY && g_fake_primary)
+    {
+        free(g_fake_primary);
+        g_fake_primary = NULL;
+        g_fake_primary_len = 0;
+        core_selection_lost(which);
+    }
+}
+
 bool backend_clipboard_set(const ClipboardItem *items, int count)
 {
     return clipmem_set(items, count);

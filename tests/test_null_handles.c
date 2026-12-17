@@ -154,6 +154,12 @@ static bool c_window_inject_text(void)
     return !window_inject_text(NULL, "a");
 }
 
+static bool c_window_inject_text_edit(void)
+{
+    CASE_VARS;
+    return !window_inject_text_edit(NULL, "a", 1);
+}
+
 static bool c_window_inject_drop(void)
 {
     CASE_VARS;
@@ -683,6 +689,7 @@ static const Case cases[] = {
     {"window_inject_key", c_window_inject_key},
     {"window_inject_char", c_window_inject_char},
     {"window_inject_text", c_window_inject_text},
+    {"window_inject_text_edit", c_window_inject_text_edit},
     {"window_inject_drop", c_window_inject_drop},
     {"window_set_live_callback", c_window_set_live_callback},
     {"window_set_user_ptr", c_window_set_user_ptr},
