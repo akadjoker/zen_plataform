@@ -341,6 +341,12 @@ static bool c_window_is_focused(void)
     return !window_is_focused(NULL);
 }
 
+static bool c_window_frame_ready(void)
+{
+    CASE_VARS;
+    return !window_frame_ready(NULL);
+}
+
 static bool c_window_is_minimized(void)
 {
     CASE_VARS;
@@ -720,6 +726,7 @@ static const Case cases[] = {
     {"window_focus", c_window_focus},
     {"window_request_attention", c_window_request_attention},
     {"window_is_focused", c_window_is_focused},
+    {"window_frame_ready", c_window_frame_ready},
     {"window_is_minimized", c_window_is_minimized},
     {"window_is_maximized", c_window_is_maximized},
     {"window_is_visible", c_window_is_visible},
