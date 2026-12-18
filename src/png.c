@@ -5,6 +5,7 @@
  */
 #include "png_internal.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -417,8 +418,25 @@ static uint32_t lz_hash(const uint8_t *p)
     return (((uint32_t)p[0] << 10) ^ ((uint32_t)p[1] << 5) ^ p[2]) & (LZ_HSIZE - 1);
 }
 
+static uint32_t adler32(const uint8_t *d, size_t n)
+{
+    uint32_t a = 1, b = 0;
+    for (size_t p = 0; p < n;)
+    {
+        size_t k = n - p < 5552 ? n - p : 5552;
+        while (k--)
+        {
+            a += d[p++];
+            b += a;
+        }
+        a %= 65521u;
+        b %= 65521u;
+    }
+    return (b << 16) | a;
+}
+
 /* zlib stream of d[0..n): header, one fixed-Huffman block, Adler-32. NULL when out of memory. */
-static uint8_t *zlib_compress(const uint8_t *d, size_t n, size_t *out_len)
+static uint8_t *zlib_deflate(const uint8_t *d, size_t n, size_t *out_len)
 {
     int32_t *head = malloc(sizeof(int32_t) * LZ_HSIZE);
     int32_t *prev = malloc(sizeof(int32_t) * LZ_WSIZE);
@@ -481,19 +499,7 @@ static uint8_t *zlib_compress(const uint8_t *d, size_t n, size_t *out_len)
     if (o.nbits)
         bo_put(&o, 0, 8 - o.nbits);
 
-    uint32_t a = 1, b = 0;
-    for (size_t p = 0; p < n;)
-    {
-        size_t k = n - p < 5552 ? n - p : 5552;
-        while (k--)
-        {
-            a += d[p++];
-            b += a;
-        }
-        a %= 65521u;
-        b %= 65521u;
-    }
-    uint32_t ad = (b << 16) | a;
+    uint32_t ad = adler32(d, n);
     bo_byte(&o, (uint8_t)(ad >> 24));
     bo_byte(&o, (uint8_t)(ad >> 16));
     bo_byte(&o, (uint8_t)(ad >> 8));
@@ -508,6 +514,29 @@ static uint8_t *zlib_compress(const uint8_t *d, size_t n, size_t *out_len)
     }
     *out_len = o.len;
     return o.buf;
+}
+
+void *zlib_compress(const void *data, size_t size, size_t *out_size)
+{
+    if (!out_size || (!data && size))
+        return NULL;
+    size_t len = 0;
+    uint8_t *z = zlib_deflate((const uint8_t *)data, size, &len);
+    if (z)
+        *out_size = len;
+    return z;
+}
+
+bool zlib_decompress(const void *data, size_t size, void *out, size_t out_size)
+{
+    if (!data || size < 6 || size > INT_MAX || out_size > INT_MAX || (!out && out_size))
+        return false;
+    int got = stbi_zlib_decode_buffer((char *)out, (int)out_size, (const char *)data, (int)size);
+    if (got < 0 || (size_t)got != out_size)
+        return false;
+    const uint8_t *tail = (const uint8_t *)data + size - 4;
+    uint32_t want = ((uint32_t)tail[0] << 24) | ((uint32_t)tail[1] << 16) | ((uint32_t)tail[2] << 8) | tail[3];
+    return adler32((const uint8_t *)out, out_size) == want;
 }
 
 static int iabs(int v)
@@ -591,7 +620,7 @@ uint8_t *png_encode_compressed(const Framebuffer *fb, size_t *out_size)
     free(trial);
 
     size_t zlen = 0;
-    uint8_t *z = zlib_compress(raw, row * h, &zlen);
+    uint8_t *z = zlib_deflate(raw, row * h, &zlen);
     free(raw);
     if (!z || zlen > 0x7FFFFFFFu)
     {

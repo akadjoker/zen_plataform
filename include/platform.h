@@ -1475,6 +1475,13 @@ extern "C"
        leads to is the one replaced (POSIX; on Windows a link is replaced). */
     PLATFORM_API bool io_save_file(const char *path, const void *data, size_t size);
 
+    /* zlib streams (RFC 1950). zlib_compress returns a heap block of *out_size bytes (free with fs_free), or NULL
+       when out of memory; it uses the fixed Huffman codes only (fast, about a tenth larger than the best level).
+       zlib_decompress inflates into exactly out_size bytes of out and checks the Adler-32: false when the stream is
+       damaged or holds another number of bytes. */
+    PLATFORM_API void *zlib_compress(const void *data, size_t size, size_t *out_size);
+    PLATFORM_API bool zlib_decompress(const void *data, size_t size, void *out, size_t out_size);
+
     PLATFORM_API uint8_t *asset_read(const char *path, size_t *out_size);
     PLATFORM_API char *asset_read_text(const char *path); /* NUL-terminated */
     PLATFORM_API bool asset_exists(const char *path);
