@@ -1814,6 +1814,12 @@ void backend_make_current_on(BackendWindow *target, BackendWindow *context)
 
 /* wglSwapIntervalEXT acts on the context that is current on this thread: on a window with no GL context of its own it would
    change another window's. A window of pixels has none. */
+bool backend_frame_ready(BackendWindow *b)
+{
+    (void)b;
+    return true;
+}
+
 void backend_set_vsync(BackendWindow *b, bool on)
 {
     if (b->render != RENDER_GL || !b->glrc)

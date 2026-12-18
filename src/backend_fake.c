@@ -364,6 +364,12 @@ void backend_make_current_on(BackendWindow *target, BackendWindow *context)
     (void)target;
     (void)context;
 }
+bool backend_frame_ready(BackendWindow *b)
+{
+    (void)b;
+    return true;
+}
+
 void backend_set_vsync(BackendWindow *b, bool on)
 {
     b->vsync = on;

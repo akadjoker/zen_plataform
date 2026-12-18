@@ -435,6 +435,11 @@ extern "C"
        top of each frame when driving the loop manually. */
     PLATFORM_API void window_begin_frame(PlatformWindow *w);
     PLATFORM_API void window_swap(PlatformWindow *w);
+    /* Whether the display has taken the last frame and wants another: window_swap would not wait. False only with vsync on, where
+       the backend knows (Wayland: until the compositor's frame callback; a covered or minimized window gets none, and is ready
+       once a second). A loop with other work than drawing asks before it draws, does that work meanwhile, and sleeps in
+       platform_wait_events, which returns when the answer changes after a false. Elsewhere always true. */
+    PLATFORM_API bool window_frame_ready(PlatformWindow *w);
 
     /* Frame loop. The callback runs once per frame. On desktop this owns the while
        loop; on platforms where the system owns the loop it registers the callback.
@@ -1469,6 +1474,13 @@ extern "C"
        each other. An existing file keeps its permissions, and a symbolic link at path is followed: the file it
        leads to is the one replaced (POSIX; on Windows a link is replaced). */
     PLATFORM_API bool io_save_file(const char *path, const void *data, size_t size);
+
+    /* zlib streams (RFC 1950). zlib_compress returns a heap block of *out_size bytes (free with fs_free), or NULL
+       when out of memory; it uses the fixed Huffman codes only (fast, about a tenth larger than the best level).
+       zlib_decompress inflates into exactly out_size bytes of out and checks the Adler-32: false when the stream is
+       damaged or holds another number of bytes. */
+    PLATFORM_API void *zlib_compress(const void *data, size_t size, size_t *out_size);
+    PLATFORM_API bool zlib_decompress(const void *data, size_t size, void *out, size_t out_size);
 
     PLATFORM_API uint8_t *asset_read(const char *path, size_t *out_size);
     PLATFORM_API char *asset_read_text(const char *path); /* NUL-terminated */

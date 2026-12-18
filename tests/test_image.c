@@ -200,6 +200,40 @@ static void test_png_memory_and_image(void)
     framebuffer_free(&fb);
 }
 
+static void test_zlib_roundtrip(void)
+{
+    size_t n = 200000;
+    unsigned char *plain = malloc(n);
+    unsigned seed = 7;
+    for (size_t i = 0; i < n; i++)
+    {
+        seed = seed * 1103515245u + 12345u;
+        plain[i] = (unsigned char)((i % 97) < 60 ? "uniform sampler2D albedo;"[i % 25] : (seed >> 16));
+    }
+    size_t packed_size = 0;
+    unsigned char *packed = zlib_compress(plain, n, &packed_size);
+    CHECK(packed != NULL);
+    CHECK(packed_size > 6 && packed_size < n);
+    unsigned char *back = malloc(n + 1);
+    CHECK(zlib_decompress(packed, packed_size, back, n));
+    CHECK(memcmp(plain, back, n) == 0);
+    CHECK(!zlib_decompress(packed, packed_size, back, n - 1));
+    CHECK(!zlib_decompress(packed, packed_size, back, n + 1));
+    packed[packed_size - 1] ^= 1u;
+    CHECK(!zlib_decompress(packed, packed_size, back, n));
+    packed[packed_size - 1] ^= 1u;
+    CHECK(!zlib_decompress(packed, 3, back, n));
+
+    size_t empty_size = 0;
+    unsigned char *empty = zlib_compress(NULL, 0, &empty_size);
+    CHECK(empty != NULL);
+    CHECK(zlib_decompress(empty, empty_size, NULL, 0));
+    fs_free(empty);
+    fs_free(packed);
+    free(back);
+    free(plain);
+}
+
 int main(void)
 {
     test_from_pixels();
@@ -208,6 +242,7 @@ int main(void)
     test_bmp_height_int_min();
     test_png_roundtrip();
     test_png_memory_and_image();
+    test_zlib_roundtrip();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

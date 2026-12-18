@@ -1212,6 +1212,16 @@ void window_swap(PlatformWindow *w)
     scope_leave();
 }
 
+bool window_frame_ready(PlatformWindow *w)
+{
+    if (!w)
+        return false;
+    g_depth++; /* it may dispatch the compositor's events, as window_swap */
+    bool ready = backend_frame_ready(w->b);
+    scope_leave();
+    return ready;
+}
+
 void app_run(PlatformWindow *w, FrameCallback frame, void *user)
 {
     if (!w || !frame)

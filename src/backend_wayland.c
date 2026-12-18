@@ -208,6 +208,7 @@ static struct
     int pointer_x, pointer_y;
     double axis_x, axis_y; /* continuous scroll of the current pointer frame */
     int v120_x, v120_y;    /* wheel notches of it, in 1/120 */
+    bool frame_woke; /* an awaited frame callback came (wait_events returns) */
 } g;
 
 static const struct wl_seat_listener seat_listener;
@@ -256,6 +257,8 @@ struct BackendWindow
 
     bool vsync;
     struct wl_callback *frame_cb; /* the frame callback of the last swap, until the compositor answers */
+    double frame_asked_at;        /* when it was asked for */
+    bool frame_awaited;           /* window_frame_ready said no: its answer ends wait_events */
 
     bool hovered;
     BackendWindow *next; /* g.windows */
@@ -2858,6 +2861,11 @@ static bool wait_events(int64_t timeout_ns)
     const int64_t start = (int64_t)time_nanos();
     for (;;)
     {
+        if (g.frame_woke)
+        {
+            g.frame_woke = false;
+            return true;
+        }
         if (g.lost || wl_display_get_error(g.display) != 0 || events_queued())
             return true; /* a broken connection is told to each window by the pump */
         while (wl_display_prepare_read(g.display) != 0)
@@ -2928,6 +2936,8 @@ static bool wait_events(int64_t timeout_ns)
         }
         if (events_queued())
             return true;
+        if (g.frame_woke)
+            continue;
         if (limit >= 0 && (int64_t)time_nanos() - start >= limit)
             return false;
     }
@@ -2985,6 +2995,9 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t time)
     (void)time;
     wl_callback_destroy(cb);
     b->frame_cb = NULL;
+    if (b->frame_awaited)
+        g.frame_woke = true;
+    b->frame_awaited = false;
 }
 
 static const struct wl_callback_listener frame_listener = {
@@ -2997,6 +3010,19 @@ static const struct wl_callback_listener frame_listener = {
    unanswered. Waiting here keeps the connection served, and gives up after a
    moment: such a window then runs slowly instead of not at all. */
 #define FRAME_WAIT_MS 50
+/* A window whose frame callback does not come (covered, minimized) is drawn this often by a loop that asks backend_frame_ready. */
+#define COVERED_FRAME_MS 1000
+
+bool backend_frame_ready(BackendWindow *b)
+{
+    if (b->render != RENDER_GL || !b->visible || !b->vsync || !b->frame_cb)
+        return true;
+    dispatch(0);
+    if (!b->frame_cb || now_ms() - b->frame_asked_at >= COVERED_FRAME_MS)
+        return true;
+    b->frame_awaited = true;
+    return false;
+}
 
 void backend_swap(BackendWindow *b)
 {
@@ -3006,10 +3032,13 @@ void backend_swap(BackendWindow *b)
     if (b->vsync)
     {
         double deadline = now_ms() + FRAME_WAIT_MS;
-        for (double left = FRAME_WAIT_MS; b->frame_cb && left > 0; left = deadline - now_ms())
+        if (b->frame_cb && now_ms() - b->frame_asked_at >= COVERED_FRAME_MS)
+            deadline = 0; /* (nobody is looking: waiting longer brings nothing) */
+        for (double left = deadline - now_ms(); b->frame_cb && left > 0; left = deadline - now_ms())
             dispatch((int)left + 1);
         if (!b->frame_cb)
         {
+            b->frame_asked_at = now_ms();
             b->frame_cb = wl_surface_frame(b->surface);
             wl_callback_add_listener(b->frame_cb, &frame_listener, b);
         }
