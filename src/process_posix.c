@@ -147,7 +147,7 @@ static void drop_output(ProcessInfo *info)
     info->out_fd = -1;
 }
 
-static int64_t spawn_impl(const char *path, const char *const *args, int argc, bool capture)
+static int64_t spawn_impl(const char *path, const char *const *args, int argc, bool capture, const char *cwd)
 {
     if (!path || !path[0] || argc < 0 || (argc > 0 && !args))
     {
@@ -220,6 +220,15 @@ static int64_t spawn_impl(const char *path, const char *const *args, int argc, b
         setsid();
         if (capture)
         {
+            if (cwd && cwd[0] && chdir(cwd) != 0)
+            {
+                static const char cmsg[] = "Could not enter directory: ";
+                ssize_t w = write(pipefd[1], cmsg, sizeof cmsg - 1);
+                w = write(pipefd[1], cwd, strlen(cwd));
+                w = write(pipefd[1], "\n", 1);
+                (void)w;
+                _exit(127);
+            }
             /* open, dup2 and close take no lock: fine in the child of a program with threads */
             int in = open("/dev/null", O_RDONLY);
             if (in >= 0 && in != STDIN_FILENO)
@@ -272,12 +281,12 @@ static int64_t spawn_impl(const char *path, const char *const *args, int argc, b
 int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console)
 {
     (void)open_console;
-    return spawn_impl(path, args, argc, false);
+    return spawn_impl(path, args, argc, false, NULL);
 }
 
-int64_t process_spawn_capture(const char *path, const char *const *args, int argc)
+int64_t process_spawn_capture(const char *path, const char *const *args, int argc, const char *cwd)
 {
-    return spawn_impl(path, args, argc, true);
+    return spawn_impl(path, args, argc, true, cwd);
 }
 
 int process_read(int64_t id, void *buffer, int capacity)

@@ -92,7 +92,7 @@ static void test_both_streams(void)
 #else
     const char *a[] = {SHELL_FLAG, "echo to_out; echo to_err 1>&2; exit 5"};
 #endif
-    int64_t id = process_spawn_capture(SHELL, a, 2);
+    int64_t id = process_spawn_capture(SHELL, a, 2, NULL);
     CHECK(id > 0);
     char out[256];
     bool ended;
@@ -110,7 +110,7 @@ static void test_nothing_yet(void)
 {
 #if !defined(_WIN32)
     const char *a[] = {SHELL_FLAG, "sleep 1; echo late"};
-    int64_t id = process_spawn_capture(SHELL, a, 2);
+    int64_t id = process_spawn_capture(SHELL, a, 2, NULL);
     CHECK(id > 0);
     char buf[64];
     CHECK(process_read(id, buf, sizeof buf) == 0); /* the child is silent for now, and the call did not wait */
@@ -128,7 +128,7 @@ static void test_output_after_exit(void)
 {
 #if !defined(_WIN32)
     const char *a[] = {SHELL_FLAG, "echo last; exit 0"};
-    int64_t id = process_spawn_capture(SHELL, a, 2);
+    int64_t id = process_spawn_capture(SHELL, a, 2, NULL);
     CHECK(id > 0);
     CHECK(wait_finished(id)); /* ended before anybody read */
     char out[64];
@@ -144,7 +144,7 @@ static void test_large_output(void)
 #if !defined(_WIN32)
     /* more than a pipe holds (64 KiB): the child waits while nobody reads, and goes on when we do */
     const char *a[] = {SHELL_FLAG, "i=0; while [ $i -lt 20000 ]; do echo 0123456789abcdef0123456789abcdef; i=$((i+1)); done"};
-    int64_t id = process_spawn_capture(SHELL, a, 2);
+    int64_t id = process_spawn_capture(SHELL, a, 2, NULL);
     CHECK(id > 0);
     static char out[1];
     bool ended;
@@ -161,7 +161,7 @@ static void test_kill_tree_with_grandchild(void)
 #if !defined(_WIN32)
     /* the grandchild keeps the pipe open: the output does not end until the whole tree is killed */
     const char *a[] = {SHELL_FLAG, "sleep 60 & echo started; wait"};
-    int64_t id = process_spawn_capture(SHELL, a, 2);
+    int64_t id = process_spawn_capture(SHELL, a, 2, NULL);
     CHECK(id > 0);
     char out[64];
     int total = 0;
@@ -187,14 +187,48 @@ static void test_kill_tree_with_grandchild(void)
 #endif
 }
 
+static void test_working_directory(void)
+{
+#if !defined(_WIN32)
+    const char *a[] = {SHELL_FLAG, "pwd"};
+    int64_t id = process_spawn_capture(SHELL, a, 2, "/usr");
+    CHECK(id > 0);
+    char out[64];
+    bool ended;
+    read_all(id, out, sizeof out, 5000, &ended);
+    CHECK(ended);
+    CHECK(strncmp(out, "/usr\n", 5) == 0);
+    CHECK(wait_finished(id));
+    CHECK(process_exit_code(id) == 0);
+
+    id = process_spawn_capture(SHELL, a, 2, "/nonexistent/directory");
+    CHECK(id > 0);
+    read_all(id, out, sizeof out, 5000, &ended);
+    CHECK(ended);
+    CHECK(strstr(out, "/nonexistent/directory") != NULL);
+    CHECK(wait_finished(id));
+    CHECK(process_exit_code(id) == 127);
+#else
+    const char *a[] = {SHELL_FLAG, "cd"};
+    int64_t id = process_spawn_capture(SHELL, a, 2, "C:\\Windows");
+    CHECK(id > 0);
+    char out[64];
+    bool ended;
+    read_all(id, out, sizeof out, 5000, &ended);
+    CHECK(ended);
+    CHECK(strncmp(out, "C:\\Windows", 10) == 0);
+    CHECK(process_spawn_capture(SHELL, a, 2, "C:\\nonexistent\\directory") == 0);
+#endif
+}
+
 static void test_refusals(void)
 {
     char buf[16];
     CHECK(process_read(0, buf, sizeof buf) == -1);
     CHECK(process_read(-5, buf, sizeof buf) == -1);
     CHECK(process_read(99999999, buf, sizeof buf) == -1);
-    CHECK(process_spawn_capture(NULL, NULL, 0) == 0);
-    CHECK(process_spawn_capture("", NULL, 0) == 0);
+    CHECK(process_spawn_capture(NULL, NULL, 0, NULL) == 0);
+    CHECK(process_spawn_capture("", NULL, 0, NULL) == 0);
 
     /* a child of plain process_spawn has no captured output */
 #if defined(_WIN32)
@@ -215,6 +249,7 @@ int main(void)
     test_output_after_exit();
     test_large_output();
     test_kill_tree_with_grandchild();
+    test_working_directory();
     test_refusals();
     printf("test_process_capture: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

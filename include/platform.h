@@ -704,8 +704,10 @@ extern "C"
        stderr go to one pipe and its stdin is empty (POSIX: /dev/null; Windows: no input handle), with no console window.
        Read the output with process_read, a little each frame: nothing here blocks. The pipe is kept after the child ends,
        until process_read has returned its end or the record is taken over by a newer child, so the last output can
-       still be read after process_is_running turns false. Returns 0 on failure. */
-    PLATFORM_API int64_t process_spawn_capture(const char *path, const char *const *args, int argc);
+       still be read after process_is_running turns false. cwd is the child's working directory (NULL or "": the parent's); a
+       directory that cannot be entered makes the spawn fail on Windows and the child end at once on POSIX (a message in
+       its output, exit code 127), as a program that cannot be started does. Returns 0 on failure. */
+    PLATFORM_API int64_t process_spawn_capture(const char *path, const char *const *args, int argc, const char *cwd);
     /* Takes up to capacity bytes of the captured output of a child process_spawn_capture started, without waiting.
        Returns the number of bytes (> 0), 0 when there is nothing to read now (the child still has the pipe open), or -1
        when the output is over (every writer has closed the pipe and what was left has been read), the id is unknown, or

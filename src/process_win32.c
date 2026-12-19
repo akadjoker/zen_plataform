@@ -176,7 +176,7 @@ static bool refresh(ProcessInfo *info)
     return false;
 }
 
-static int64_t spawn_impl(const char *path, const char *const *args, int argc, bool open_console, bool capture)
+static int64_t spawn_impl(const char *path, const char *const *args, int argc, bool open_console, bool capture, const char *cwd)
 {
     if (!path || !path[0] || argc < 0 || (argc > 0 && !args))
     {
@@ -197,6 +197,21 @@ static int64_t spawn_impl(const char *path, const char *const *args, int argc, b
         free(command);
         error_set("invalid UTF-8");
         return 0;
+    }
+
+    wchar_t *wide_cwd = NULL;
+    if (cwd && cwd[0])
+    {
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cwd, -1, NULL, 0);
+        wide_cwd = n > 0 ? (wchar_t *)malloc((size_t)n * sizeof *wide_cwd) : NULL;
+        if (!wide_cwd || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cwd, -1, wide_cwd, n) <= 0)
+        {
+            free(wide_cwd);
+            free(wide);
+            free(command);
+            error_set("invalid UTF-8");
+            return 0;
+        }
     }
 
     STARTUPINFOW si;
@@ -221,6 +236,7 @@ static int64_t spawn_impl(const char *path, const char *const *args, int argc, b
                 CloseHandle(write_end);
             }
             win32_error("Could not create output pipe", command);
+            free(wide_cwd);
             free(wide);
             free(command);
             return 0;
@@ -241,12 +257,14 @@ static int64_t spawn_impl(const char *path, const char *const *args, int argc, b
             CloseHandle(read_end);
             CloseHandle(write_end);
         }
+        free(wide_cwd);
         free(wide);
         free(command);
         error_set("too many child processes");
         return 0;
     }
-    BOOL ok = CreateProcessW(NULL, wide, NULL, NULL, capture ? TRUE : FALSE, flags, NULL, NULL, &si, &pi);
+    BOOL ok = CreateProcessW(NULL, wide, NULL, NULL, capture ? TRUE : FALSE, flags, NULL, wide_cwd, &si, &pi);
+    free(wide_cwd);
     if (capture)
         CloseHandle(write_end); /* the child has its copy; the end of its output is the end of the pipe */
     if (!ok)
@@ -303,12 +321,12 @@ static int64_t spawn_impl(const char *path, const char *const *args, int argc, b
 
 int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console)
 {
-    return spawn_impl(path, args, argc, open_console, false);
+    return spawn_impl(path, args, argc, open_console, false, NULL);
 }
 
-int64_t process_spawn_capture(const char *path, const char *const *args, int argc)
+int64_t process_spawn_capture(const char *path, const char *const *args, int argc, const char *cwd)
 {
-    return spawn_impl(path, args, argc, false, true);
+    return spawn_impl(path, args, argc, false, true, cwd);
 }
 
 int process_read(int64_t id, void *buffer, int capacity)
