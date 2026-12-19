@@ -12,6 +12,7 @@ typedef struct
     DWORD pid;
     HANDLE process;
     HANDLE job; /* NULL when the job could not be made or joined */
+    HANDLE out; /* process_spawn_capture: the read end of the output pipe, NULL once it was read to its end */
     bool running;
     int exit_code;
     unsigned long order; /* when it was started: the oldest finished record makes room first */
@@ -60,8 +61,16 @@ static ProcessInfo *free_slot(void)
     return oldest;
 }
 
+static void drop_output(ProcessInfo *info)
+{
+    if (info->out)
+        CloseHandle(info->out);
+    info->out = NULL;
+}
+
 static void release_slot(ProcessInfo *slot)
 {
+    drop_output(slot);
     if (slot->process)
         CloseHandle(slot->process);
     if (slot->job)
@@ -167,7 +176,7 @@ static bool refresh(ProcessInfo *info)
     return false;
 }
 
-int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console)
+static int64_t spawn_impl(const char *path, const char *const *args, int argc, bool open_console, bool capture)
 {
     if (!path || !path[0] || argc < 0 || (argc > 0 && !args))
     {
@@ -196,20 +205,54 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
     si.cb = sizeof si;
     ZeroMemory(&pi, sizeof pi);
     DWORD flags = NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED | (open_console ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW);
+    HANDLE read_end = NULL, write_end = NULL;
+    if (capture)
+    {
+        /* Only the write end is inheritable; the child gets it as stdout and stderr, and no stdin. */
+        SECURITY_ATTRIBUTES sa;
+        ZeroMemory(&sa, sizeof sa);
+        sa.nLength = sizeof sa;
+        sa.bInheritHandle = TRUE;
+        if (!CreatePipe(&read_end, &write_end, &sa, 0) || !SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0))
+        {
+            if (read_end)
+            {
+                CloseHandle(read_end);
+                CloseHandle(write_end);
+            }
+            win32_error("Could not create output pipe", command);
+            free(wide);
+            free(command);
+            return 0;
+        }
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = NULL;
+        si.hStdOutput = write_end;
+        si.hStdError = write_end;
+    }
 
     AcquireSRWLockExclusive(&g_lock);
     ProcessInfo *slot = free_slot();
     if (!slot)
     {
         ReleaseSRWLockExclusive(&g_lock);
+        if (capture)
+        {
+            CloseHandle(read_end);
+            CloseHandle(write_end);
+        }
         free(wide);
         free(command);
         error_set("too many child processes");
         return 0;
     }
-    BOOL ok = CreateProcessW(NULL, wide, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi);
+    BOOL ok = CreateProcessW(NULL, wide, NULL, NULL, capture ? TRUE : FALSE, flags, NULL, NULL, &si, &pi);
+    if (capture)
+        CloseHandle(write_end); /* the child has its copy; the end of its output is the end of the pipe */
     if (!ok)
     {
+        if (capture)
+            CloseHandle(read_end);
         ReleaseSRWLockExclusive(&g_lock);
         win32_error("Could not create child process", command);
         free(wide);
@@ -234,6 +277,8 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
         CloseHandle(pi.hProcess);
         if (job)
             CloseHandle(job);
+        if (capture)
+            CloseHandle(read_end);
         SetLastError(err);
         ReleaseSRWLockExclusive(&g_lock);
         win32_error("Could not start child process", command);
@@ -243,6 +288,7 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
     }
     CloseHandle(pi.hThread);
     release_slot(slot);
+    slot->out = capture ? read_end : NULL;
     slot->job = job;
     slot->pid = pi.dwProcessId;
     slot->process = pi.hProcess;
@@ -253,6 +299,51 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
     free(wide);
     free(command);
     return (int64_t)pi.dwProcessId;
+}
+
+int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console)
+{
+    return spawn_impl(path, args, argc, open_console, false);
+}
+
+int64_t process_spawn_capture(const char *path, const char *const *args, int argc)
+{
+    return spawn_impl(path, args, argc, false, true);
+}
+
+int process_read(int64_t id, void *buffer, int capacity)
+{
+    DWORD pid;
+    if (!id_to_pid(id, &pid) || (capacity > 0 && !buffer))
+        return -1;
+    if (capacity <= 0)
+        return 0;
+    AcquireSRWLockExclusive(&g_lock);
+    ProcessInfo *info = find_process(pid);
+    int result = -1;
+    if (info && info->out)
+    {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(info->out, NULL, 0, NULL, &avail, NULL))
+        {
+            drop_output(info); /* ERROR_BROKEN_PIPE: every writer has closed it and nothing is left */
+        }
+        else if (avail == 0)
+        {
+            result = 0;
+        }
+        else
+        {
+            DWORD got = 0;
+            DWORD want = avail < (DWORD)capacity ? avail : (DWORD)capacity;
+            if (ReadFile(info->out, buffer, want, &got, NULL) && got > 0)
+                result = (int)got;
+            else
+                drop_output(info);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return result;
 }
 
 bool process_is_running(int64_t id)

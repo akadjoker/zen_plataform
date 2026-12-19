@@ -5,6 +5,7 @@
 #include "error_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -26,6 +27,11 @@ typedef struct
        process_kill_tree must not signal it. Set at the spawn, so it is true for every child that runs (reap_children looks
        at the records that have it, and at no other); cleared by the first look that finds the group empty. */
     bool group;
+    /* process_spawn_capture: the read end of the pipe the child's stdout and stderr go to (non-blocking). capture is
+       true for such a child; out_fd is -1 once the pipe was read to its end (or its record was taken over). The
+       descriptor stays open after the child ends, so the output it left can still be read. */
+    bool capture;
+    int out_fd;
     int exit_code; /* -1 when the system no longer knew the child (somebody else waited for it) */
     unsigned long order; /* when the child was started: the oldest finished record is the one that makes room */
 } ProcessInfo;
@@ -132,9 +138,17 @@ static void reap_children(void)
     }
 }
 
-int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console)
+/* A record that is given up (taken over by a newer child, or forgotten): the pipe it still holds is closed. */
+static void drop_output(ProcessInfo *info)
 {
-    (void)open_console;
+    if (info->capture && info->out_fd >= 0)
+        close(info->out_fd);
+    info->capture = false;
+    info->out_fd = -1;
+}
+
+static int64_t spawn_impl(const char *path, const char *const *args, int argc, bool capture)
+{
     if (!path || !path[0] || argc < 0 || (argc > 0 && !args))
     {
         error_set("invalid argument");
@@ -161,9 +175,41 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
         return 0;
     }
 
+    int pipefd[2] = {-1, -1};
+    if (capture)
+    {
+        /* close-on-exec on both ends (pipe2 is not everywhere), so a child started later does not keep this pipe open;
+           the lock is held, so no other process_spawn forks in between, and dup2 clears the flag on the copies the child
+           uses. */
+        if (pipe(pipefd) != 0)
+        {
+            pthread_mutex_unlock(&g_lock);
+            free(argv);
+            error_set("cannot make a pipe: %s", strerror(errno));
+            return 0;
+        }
+        int fl = fcntl(pipefd[0], F_GETFL);
+        if (fl < 0 || fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK) != 0 || fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) != 0 ||
+            fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) != 0)
+        {
+            int err = errno;
+            close(pipefd[0]);
+            close(pipefd[1]);
+            pthread_mutex_unlock(&g_lock);
+            free(argv);
+            error_set("cannot make a pipe: %s", strerror(err));
+            return 0;
+        }
+    }
+
     pid_t pid = fork();
     if (pid < 0)
     {
+        if (capture)
+        {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
         pthread_mutex_unlock(&g_lock);
         free(argv);
         error_set("cannot fork: %s", strerror(errno));
@@ -172,6 +218,18 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
     if (pid == 0)
     {
         setsid();
+        if (capture)
+        {
+            /* open, dup2 and close take no lock: fine in the child of a program with threads */
+            int in = open("/dev/null", O_RDONLY);
+            if (in >= 0 && in != STDIN_FILENO)
+            {
+                dup2(in, STDIN_FILENO);
+                close(in);
+            }
+            dup2(pipefd[1], STDOUT_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+        }
         execvp(path, argv);
         /* The child of a program with threads has only the thread that forked, and a lock another thread held at the fork is
            held for ever: stdio must not be used here. With stderr locked by a thread of the parent (flockfile, or a printf in
@@ -190,7 +248,17 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
        owner's, and would hide this child (find_process takes the first match). */
     for (int i = 0; i < PROCESS_CAP; i++)
         if (&g_processes[i] != slot && g_processes[i].pid == pid)
+        {
+            drop_output(&g_processes[i]);
             memset(&g_processes[i], 0, sizeof g_processes[i]);
+        }
+    drop_output(slot);
+    if (capture)
+    {
+        close(pipefd[1]); /* the child has its copies; the end of its output is the end of the pipe */
+        slot->capture = true;
+        slot->out_fd = pipefd[0];
+    }
     slot->pid = pid;
     slot->running = true;
     slot->group = true;
@@ -199,6 +267,44 @@ int64_t process_spawn(const char *path, const char *const *args, int argc, bool 
     pthread_mutex_unlock(&g_lock);
     free(argv);
     return (int64_t)pid;
+}
+
+int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console)
+{
+    (void)open_console;
+    return spawn_impl(path, args, argc, false);
+}
+
+int64_t process_spawn_capture(const char *path, const char *const *args, int argc)
+{
+    return spawn_impl(path, args, argc, true);
+}
+
+int process_read(int64_t id, void *buffer, int capacity)
+{
+    pid_t pid;
+    if (!id_to_pid(id, &pid) || (capacity > 0 && !buffer))
+        return -1;
+    if (capacity <= 0)
+        return 0;
+    pthread_mutex_lock(&g_lock);
+    ProcessInfo *info = find_process(pid);
+    int result = -1;
+    if (info && info->capture && info->out_fd >= 0)
+    {
+        ssize_t n;
+        do
+            n = read(info->out_fd, buffer, (size_t)capacity);
+        while (n < 0 && errno == EINTR);
+        if (n > 0)
+            result = (int)n;
+        else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            result = 0;
+        else
+            drop_output(info); /* end of the output (every writer has closed the pipe), or a pipe that failed */
+    }
+    pthread_mutex_unlock(&g_lock);
+    return result;
 }
 
 bool process_is_running(int64_t id)

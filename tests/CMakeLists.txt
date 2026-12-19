@@ -81,6 +81,7 @@ else()
 endif()
 add_unit_test(test_fs ${FS_SRC})
 add_unit_test(test_process ${PROCESS_SRC})
+add_unit_test(test_process_capture ${PROCESS_SRC})
 if(NOT WIN32)
     # includes src/process_posix.c itself, so only its dependencies are compiled in
     add_unit_test(test_process_hostile ${PROCESS_SRC})

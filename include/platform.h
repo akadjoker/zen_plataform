@@ -700,6 +700,17 @@ extern "C"
        remembered, so the exit code can be read after is_running turns false. Safe
        to call from several threads. */
     PLATFORM_API int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console);
+    /* Like process_spawn (same session and process group, same id rules, same 128 records), but the child's stdout and
+       stderr go to one pipe and its stdin is empty (POSIX: /dev/null; Windows: no input handle), with no console window.
+       Read the output with process_read, a little each frame: nothing here blocks. The pipe is kept after the child ends,
+       until process_read has returned its end or the record is taken over by a newer child, so the last output can
+       still be read after process_is_running turns false. Returns 0 on failure. */
+    PLATFORM_API int64_t process_spawn_capture(const char *path, const char *const *args, int argc);
+    /* Takes up to capacity bytes of the captured output of a child process_spawn_capture started, without waiting.
+       Returns the number of bytes (> 0), 0 when there is nothing to read now (the child still has the pipe open), or -1
+       when the output is over (every writer has closed the pipe and what was left has been read), the id is unknown, or
+       the child was not started by process_spawn_capture. After -1 every call returns -1. */
+    PLATFORM_API int process_read(int64_t id, void *buffer, int capacity);
     PLATFORM_API bool process_is_running(int64_t id);
     /* -1 while the process runs or when the id is unknown. An id that no process id can be (0, negative, wider than the
        system's 32 bits) is unknown to every function here, and no process is touched. */
