@@ -34,6 +34,10 @@ struct IoStream
 
 IoStream *io_stream_alloc(const IoVTable *vt);
 
+/* What the source of asset_set_source has at a relative path: false when there is no source, the path is absolute or the
+   source does not have it. The error state is left alone. */
+bool io_source_info(const char *path, PathInfo *out);
+
 typedef enum
 {
     IO_MODE_READ = 1,

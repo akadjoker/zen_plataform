@@ -5,6 +5,7 @@
 #endif
 
 #include "platform.h"
+#include "io_internal.h"
 #include "os_backend.h"
 #include "error_internal.h"
 
@@ -45,6 +46,8 @@ bool fs_get_path_info(const char *path, PathInfo *out)
     struct stat st;
     if (!path || !path[0])
         return error_set("empty path");
+    if (io_source_info(path, out))
+        return true;
     if (stat(path, &st) != 0)
         return error_set("cannot stat '%s': %s", path, strerror(errno));
     if (out)

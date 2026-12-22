@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "io_internal.h"
 #include "os_backend.h"
 #include "win32_util.h"
 #include "error_internal.h"
@@ -36,6 +37,8 @@ bool fs_get_path_info(const char *path, PathInfo *out)
     WIN32_FILE_ATTRIBUTE_DATA data;
     if (!path || !path[0])
         return error_set("empty path");
+    if (io_source_info(path, out))
+        return true;
     if (!win32_widen_path(path, wide, PATH_CAP))
         return false;
     if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &data))

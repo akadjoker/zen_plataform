@@ -144,6 +144,29 @@ IoStream *io_open_memory_owned(void *mem, size_t size, void (*release)(void *mem
     return s;
 }
 
+/* ---- the source of the assets ---- */
+
+static AssetSource g_source;
+
+void asset_set_source(const AssetSource *source)
+{
+    if (source && source->open && source->info)
+        g_source = *source;
+    else
+        memset(&g_source, 0, sizeof g_source);
+}
+
+static IoStream *source_open(const char *path)
+{
+    return g_source.open && !path_is_absolute(path) ? g_source.open(g_source.user, path) : NULL;
+}
+
+bool io_source_info(const char *path, PathInfo *out)
+{
+    PathInfo info;
+    return g_source.info && path && path[0] && !path_is_absolute(path) && g_source.info(g_source.user, path, out ? out : &info);
+}
+
 /* ---- files ---- */
 
 #if defined(__ANDROID__)
@@ -168,6 +191,12 @@ IoStream *io_open_file(const char *path, const char *mode)
     {
         error_set("invalid mode '%s'", mode ? mode : "(null)");
         return NULL;
+    }
+    if (flags == IO_MODE_READ)
+    {
+        IoStream *routed = source_open(path);
+        if (routed)
+            return routed;
     }
 #if defined(__ANDROID__)
     if (!path_is_absolute(path))
@@ -398,7 +427,9 @@ IoStream *io_open_asset(const char *path)
         error_set("empty path");
         return NULL;
     }
-    IoStream *s = os_backend_asset_open(path);
+    IoStream *s = source_open(path);
+    if (!s)
+        s = os_backend_asset_open(path);
     if (s)
         return s;
     if (!asset_disk_path(path, full, sizeof full))
@@ -421,6 +452,8 @@ bool asset_exists(const char *path)
     char full[PATH_CAP];
     if (!path || !path[0])
         return false;
+    if (io_source_info(path, NULL))
+        return true;
     int routed = os_backend_asset_exists(path);
     if (routed >= 0)
         return routed != 0;

@@ -644,6 +644,67 @@ static void test_assets(void)
     asset_set_root(NULL);
 }
 
+/* Two entries, "in/pack.txt" and "both.txt"; the second is on the disk too. */
+static IoStream *source_open(void *user, const char *path)
+{
+    ++*(int *)user;
+    if (strcmp(path, "in/pack.txt") == 0)
+        return io_open_memory("from the pack", 13);
+    return strcmp(path, ROOT "/both.txt") == 0 ? io_open_memory("pack", 4) : NULL;
+}
+
+static bool source_info(void *user, const char *path, PathInfo *out)
+{
+    ++*(int *)user;
+    if (strcmp(path, "in/pack.txt") != 0 && strcmp(path, ROOT "/both.txt") != 0)
+        return false;
+    out->type = PATH_TYPE_FILE;
+    out->size = path[0] == 'i' ? 13 : 4;
+    out->modify_time_ns = 5000000000;
+    return true;
+}
+
+static void test_source(void)
+{
+    int asked = 0;
+    AssetSource source = {source_open, source_info, &asked};
+    size_t n = 0;
+    CHECK(io_save_file(ROOT "/both.txt", "on the disk", 11));
+    CHECK(io_save_file(ROOT "/disk.txt", "disk", 4));
+    asset_set_source(&source);
+
+    char *text = io_load_file("in/pack.txt", &n);
+    CHECK(text && n == 13 && strcmp(text, "from the pack") == 0);
+    fs_free(text);
+    text = (char *)asset_read("in/pack.txt", &n);
+    CHECK(text && n == 13);
+    fs_free(text);
+    CHECK(asset_exists("in/pack.txt") && file_exists("in/pack.txt") && file_size("in/pack.txt") == 13);
+    CHECK(file_mod_time("in/pack.txt") == 5 && fs_get_path_info("in/pack.txt", NULL));
+
+    text = (char *)file_read(ROOT "/both.txt", &n);
+    CHECK(text && strcmp(text, "pack") == 0);
+    fs_free(text);
+    text = (char *)file_read(ROOT "/disk.txt", &n);
+    CHECK(text && strcmp(text, "disk") == 0);
+    fs_free(text);
+    CHECK(file_size(ROOT "/disk.txt") == 4 && !file_exists("none.txt") && io_load_file("none.txt", &n) == NULL);
+
+    /* writing, reading and writing, and absolute paths */
+    asked = 0;
+    IoStream *s = io_open_file(ROOT "/both.txt", "r+");
+    CHECK(s && io_size(s) == 11);
+    io_close(s);
+    char full[1024];
+    CHECK(path_join(full, sizeof full, dir_current(), ROOT "/both.txt") && file_size(full) == 11);
+    CHECK(io_save_file(ROOT "/both.txt", "again", 5) && asked == 0);
+
+    asset_set_source(NULL);
+    CHECK(file_size(ROOT "/both.txt") == 5 && !file_exists("in/pack.txt"));
+    remove(ROOT "/both.txt");
+    remove(ROOT "/disk.txt");
+}
+
 static void cleanup(void)
 {
     remove(ROOT "/m.bin");
@@ -672,6 +733,7 @@ int main(void)
 #endif
     test_unsized_files();
     test_assets();
+    test_source();
 
     cleanup();
 

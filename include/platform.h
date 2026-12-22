@@ -1495,12 +1495,20 @@ extern "C"
     PLATFORM_API void *zlib_compress(const void *data, size_t size, size_t *out_size);
     PLATFORM_API bool zlib_decompress(const void *data, size_t size, void *out, size_t out_size);
 
+    typedef struct AssetSource AssetSource;
     PLATFORM_API uint8_t *asset_read(const char *path, size_t *out_size);
     PLATFORM_API char *asset_read_text(const char *path); /* NUL-terminated */
     PLATFORM_API bool asset_exists(const char *path);
     /* Root that asset_* reads from until a backend routes them. Defaults to the
        application directory. */
     PLATFORM_API void asset_set_root(const char *path);
+    /* Where the assets of a shipped program are when they are not files of their own: a pack beside the executable.
+       With a source set, every relative path that is only read is asked to it first, by the asset_ functions and by
+       io_open_file("r"), io_load_file, file_read, file_exists, file_size, file_mod_time and fs_get_path_info; what it
+       does not have is looked for where it always was. So a program reads its assets by one relative path whether they
+       are files or in a pack. Absolute paths, writing and directory listing never ask it. NULL takes it away. The struct
+       is copied. Not to be called while another thread reads. */
+    PLATFORM_API void asset_set_source(const AssetSource *source);
 
     PLATFORM_API uint8_t *file_read(const char *path, size_t *out_size);
     PLATFORM_API char *file_read_text(const char *path);
@@ -1540,6 +1548,17 @@ extern "C"
         int64_t size;
         int64_t modify_time_ns; /* unix epoch */
     } PathInfo;
+
+    /* See asset_set_source. Both may be called from several threads at the same time, with the path as the caller wrote it
+       (not normalized), and must not read relative paths themselves. */
+    struct AssetSource
+    {
+        /* A stream of the asset, or NULL when the source does not have it. */
+        IoStream *(*open)(void *user, const char *path);
+        /* False when the source does not have it. out is never NULL. */
+        bool (*info)(void *user, const char *path, PathInfo *out);
+        void *user;
+    };
 
     /* Return false and set platform_get_error() on failure. Symlinks are followed
        by fs_get_path_info and not by fs_remove_path. */
