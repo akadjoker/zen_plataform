@@ -375,7 +375,8 @@ extern "C"
 
     /* Messages below the current level are dropped (default LOGLEVEL_INFO). The
        default sink prints "[LEVEL] text" to stderr, to logcat on Android, and to
-       the debugger output on Windows. log_set_callback replaces it, NULL restores
+       the debugger output on Windows, where a program of the windows subsystem
+       writes to the console it was started from. log_set_callback replaces it, NULL restores
        it. The platform itself logs the errors it reports through
        platform_get_error at LOGLEVEL_DEBUG. Set the level and callback before
        starting threads; the text is cut at 1023 bytes. */
