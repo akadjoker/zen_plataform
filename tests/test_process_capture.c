@@ -221,6 +221,58 @@ static void test_working_directory(void)
 #endif
 }
 
+static void test_input(void)
+{
+#if !defined(_WIN32)
+    const char *a[] = {SHELL_FLAG, "while read x; do echo got $x; done; echo over"};
+    int64_t id = process_spawn_pipes(SHELL, a, 2, NULL);
+    CHECK(id > 0);
+    CHECK(process_write(id, "one\n", 4) == 4);
+    char out[256];
+    bool ended;
+    read_all(id, out, sizeof out, 200, &ended);
+    CHECK(!ended);
+    CHECK(strcmp(out, "got one\n") == 0);
+    CHECK(process_write(id, "two\n", 4) == 4);
+    CHECK(process_close_input(id));
+    CHECK(!process_close_input(id));
+    CHECK(process_write(id, "x\n", 2) == -1);
+    read_all(id, out, sizeof out, 5000, &ended);
+    CHECK(ended);
+    CHECK(strcmp(out, "got two\nover\n") == 0);
+    CHECK(wait_finished(id));
+
+    /* a child that does not read: the pipe fills up, and the call never waits */
+    const char *b[] = {SHELL_FLAG, "sleep 60"};
+    id = process_spawn_pipes(SHELL, b, 2, NULL);
+    CHECK(id > 0);
+    static char block[65536];
+    int sent = 0, n;
+    while ((n = process_write(id, block, sizeof block)) > 0)
+        sent += n;
+    CHECK(n == 0);
+    CHECK(sent > 0);
+    CHECK(process_kill_tree(id));
+    CHECK(process_write(id, "x", 1) == -1);
+
+    /* a child that closed its stdin: -1, and no SIGPIPE ends this program */
+    const char *c[] = {SHELL_FLAG, "exec 0<&-; echo closed; sleep 60"};
+    id = process_spawn_pipes(SHELL, c, 2, NULL);
+    CHECK(id > 0);
+    read_all(id, out, sizeof out, 300, &ended);
+    CHECK(strcmp(out, "closed\n") == 0);
+    CHECK(process_write(id, "x", 1) == -1);
+    CHECK(process_kill_tree(id));
+
+    /* no input asked for */
+    const char *d[] = {SHELL_FLAG, "cat; echo end"};
+    id = process_spawn_capture(SHELL, d, 2, NULL);
+    CHECK(process_write(id, "x", 1) == -1);
+    read_all(id, out, sizeof out, 5000, &ended);
+    CHECK(strcmp(out, "end\n") == 0);
+#endif
+}
+
 static void test_refusals(void)
 {
     char buf[16];
@@ -250,6 +302,7 @@ int main(void)
     test_large_output();
     test_kill_tree_with_grandchild();
     test_working_directory();
+    test_input();
     test_refusals();
     printf("test_process_capture: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

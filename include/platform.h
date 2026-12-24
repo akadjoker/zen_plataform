@@ -713,6 +713,15 @@ extern "C"
        when the output is over (every writer has closed the pipe and what was left has been read), the id is unknown, or
        the child was not started by process_spawn_capture. After -1 every call returns -1. */
     PLATFORM_API int process_read(int64_t id, void *buffer, int capacity);
+    /* process_spawn_capture with the child's stdin open too: what process_write sends is what the child reads there. */
+    PLATFORM_API int64_t process_spawn_pipes(const char *path, const char *const *args, int argc, const char *cwd);
+    /* Sends up to size bytes to the stdin of a child process_spawn_pipes started, without waiting. Returns the bytes the
+       pipe took (fewer than size when it filled up: send the rest later), 0 when it is full now, or -1 when the child
+       closed its stdin or ended, process_close_input was called, or the child was not started by process_spawn_pipes.
+       A child that is gone raises no signal in the caller. */
+    PLATFORM_API int process_write(int64_t id, const void *data, int size);
+    /* The child reads the end of its input once it has read what was sent. False when it has no input open. */
+    PLATFORM_API bool process_close_input(int64_t id);
     PLATFORM_API bool process_is_running(int64_t id);
     /* -1 while the process runs or when the id is unknown. An id that no process id can be (0, negative, wider than the
        system's 32 bits) is unknown to every function here, and no process is touched. */
