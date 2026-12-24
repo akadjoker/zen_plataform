@@ -88,6 +88,9 @@ static struct
 
     uint32_t enter_serial;
 
+    /* what the client asked of its xdg_toplevel */
+    int moves, resizes, menus, maximizes, unmaximizes, menu_x, menu_y;
+
     /* the data device (the CLIPBOARD): see "the data device" below. main_client is the client of the library (the one that
        bound wl_compositor); kb_focus is whether it has the keyboard focus. */
     bool d_advertise;
@@ -330,18 +333,48 @@ static void xdg_destroy_req(struct wl_client *c, struct wl_resource *r)
     wl_resource_destroy(r);
 }
 
+static void toplevel_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial, int32_t x,
+                          int32_t y)
+{
+    (void)c, (void)r, (void)seat, (void)serial;
+    S.menus++;
+    S.menu_x = x;
+    S.menu_y = y;
+}
+static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial)
+{
+    (void)c, (void)r, (void)seat, (void)serial;
+    S.moves++;
+}
+static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial,
+                            uint32_t edges)
+{
+    (void)c, (void)r, (void)seat, (void)serial, (void)edges;
+    S.resizes++;
+}
+static void toplevel_maximize(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c, (void)r;
+    S.maximizes++;
+}
+static void toplevel_unmaximize(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c, (void)r;
+    S.unmaximizes++;
+}
+
 static const struct xdg_toplevel_interface toplevel_impl = {
     .destroy = xdg_destroy_req,
     .set_parent = (void *)unused_request,
     .set_title = (void *)unused_request,
     .set_app_id = (void *)unused_request,
-    .show_window_menu = (void *)unused_request,
-    .move = (void *)unused_request,
-    .resize = (void *)unused_request,
+    .show_window_menu = toplevel_menu,
+    .move = toplevel_move,
+    .resize = toplevel_resize,
     .set_max_size = (void *)unused_request,
     .set_min_size = (void *)unused_request,
-    .set_maximized = (void *)unused_request,
-    .unset_maximized = (void *)unused_request,
+    .set_maximized = toplevel_maximize,
+    .unset_maximized = toplevel_unmaximize,
     .set_fullscreen = (void *)unused_request,
     .unset_fullscreen = (void *)unused_request,
     .set_minimized = (void *)unused_request,
@@ -1230,7 +1263,7 @@ static void run_cmd(const Cmd *c)
         break;
     case CMD_PTR_BUTTON:
         if (S.pointer)
-            wl_pointer_send_button(S.pointer, ++S.serial, 0, (uint32_t)c->a,
+            wl_pointer_send_button(S.pointer, ++S.serial, (uint32_t)c->c, (uint32_t)c->a,
                                    c->b ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
         break;
     case CMD_PTR_AXIS:
@@ -2144,6 +2177,65 @@ static void test_drop(PlatformWindow *w)
     CHECK(d2 && d2->x == 70 && d2->y == 80);
 }
 
+static HitTestResult bar_hit(PlatformWindow *w, int x, int y, void *user)
+{
+    (void)w, (void)user;
+    return y >= 30 ? HIT_NORMAL : x < 5 ? HIT_RESIZE_LEFT : HIT_DRAG;
+}
+
+static void click_at(PlatformWindow *w, int x, int y, int button, int time)
+{
+    cmd(CMD_PTR_MOVE, x, y, 0, 0);
+    cmd(CMD_PTR_BUTTON, button, 1, time, 0);
+    cmd(CMD_PTR_BUTTON, button, 0, time + 20, 0);
+    cmd(CMD_PTR_FRAME, 0, 0, 0, 0);
+    CHECK(settle(w));
+}
+
+/* The title bar of the application's own: drag, double press, window menu. */
+static void test_title_bar(PlatformWindow *w)
+{
+    window_set_hit_test(w, bar_hit, NULL);
+    cmd(CMD_PTR_ENTER, 100, 100, 0, 0);
+    CHECK(settle(w));
+    reset();
+    S.moves = S.resizes = S.menus = S.maximizes = S.unmaximizes = 0;
+
+    click_at(w, 100, 10, BTN_LEFT, 1000);
+    CHECK(S.moves == 1 && S.maximizes == 0);
+    click_at(w, 101, 11, BTN_LEFT, 1200);
+    CHECK(S.moves == 1 && S.maximizes == 1);
+    click_at(w, 101, 11, BTN_LEFT, 1300); /* the third press starts again */
+    CHECK(S.moves == 2 && S.maximizes == 1);
+    click_at(w, 100, 10, BTN_LEFT, 3000); /* too slow */
+    click_at(w, 100, 10, BTN_LEFT, 3500);
+    CHECK(S.maximizes == 1);
+    click_at(w, 100, 10, BTN_LEFT, 5000); /* a press somewhere else between the two */
+    click_at(w, 100, 100, BTN_LEFT, 5100);
+    click_at(w, 100, 10, BTN_LEFT, 5200);
+    CHECK(S.maximizes == 1);
+    click_at(w, 2, 10, BTN_LEFT, 7000);
+    CHECK(S.resizes == 1);
+
+    window_set_size_limits(w, 300, 200, 300, 200); /* a window of a fixed size is not maximized */
+    click_at(w, 100, 10, BTN_LEFT, 8000);
+    click_at(w, 100, 10, BTN_LEFT, 8100);
+    CHECK(S.maximizes == 1);
+    window_set_size_limits(w, 0, 0, 0, 0);
+
+    reset();
+    click_at(w, 100, 12, BTN_RIGHT, 9000);
+    CHECK(S.menus == 1 && S.menu_x == 100 && S.menu_y == 12);
+    CHECK(count(EVENT_MOUSE_BUTTON) == 0);
+    click_at(w, 100, 100, BTN_RIGHT, 9500); /* the client area keeps its right button */
+    CHECK(S.menus == 1);
+    CHECK(count(EVENT_MOUSE_BUTTON) == 2);
+
+    window_set_hit_test(w, NULL, NULL);
+    cmd(CMD_PTR_LEAVE, 0, 0, 0, 0);
+    CHECK(settle(w));
+}
+
 static void test_configure(PlatformWindow *w)
 {
     int w0, h0;
@@ -2438,6 +2530,7 @@ int main(int argc, char **argv)
     test_captured(w);
 #endif
     test_drop(w);
+    test_title_bar(w);
     test_configure(w);
 #ifdef ZEN_WL_PRIMARY
     test_primary_we_own(w);

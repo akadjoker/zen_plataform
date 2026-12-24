@@ -14,6 +14,7 @@
 #include "gamepad_internal.h"
 #include "mime_util.h"
 #include "uri_list.h"
+#include "title_click.h"
 
 #include <wayland-client.h>
 #include <wayland-cursor.h>
@@ -227,6 +228,7 @@ static void decor_leave(DecorPart *d);
 static void decor_button(DecorPart *d, uint32_t serial, uint32_t button, bool down);
 static void decor_extents(const BackendWindow *b, bool maximized, bool fullscreen, int *l, int *t, int *r, int *bt);
 static void start_move_resize(BackendWindow *b, HitTestResult r, uint32_t serial);
+static bool decor_resizable(const BackendWindow *b);
 static int hit_cursor_for(HitTestResult r);
 
 struct BackendWindow
@@ -278,6 +280,8 @@ struct BackendWindow
     int decor_ext[4];   /* the frame as last sent: left, top, right, bottom */
     int hover_button, press_button;
     double title_click_ms;
+    TitleClick app_title_click;
+    bool hit_menu;
     HitTestFunc hit_cb; /* a title bar and edges of the application's own */
     PlatformWindow *hit_w;
     void *hit_user;
@@ -1202,7 +1206,6 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
 {
     (void)data;
     (void)p;
-    (void)time;
     g.serial = serial;
     if (g.pointer_decor)
     {
@@ -1223,13 +1226,44 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
             if (r != HIT_NORMAL)
             {
                 b->hit_press = true;
+                if (r != HIT_DRAG)
+                    title_click_cancel(&b->app_title_click);
+                else if (title_click_press(&b->app_title_click, time, g.pointer_x, g.pointer_y) && decor_resizable(b))
+                {
+                    if (b->maximized)
+                        backend_restore(b);
+                    else
+                        backend_maximize(b);
+                    return;
+                }
                 start_move_resize(b, r, serial);
                 return;
             }
+            title_click_cancel(&b->app_title_click);
         }
         else if (b->hit_press)
         {
             b->hit_press = false;
+            return;
+        }
+    }
+    /* The right button on that title bar asks for the window menu. */
+    if (b->hit_cb && button == BTN_RIGHT)
+    {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED)
+        {
+            title_click_cancel(&b->app_title_click);
+            b->hit_menu = b->toplevel && g.seat &&
+                          b->hit_cb(b->hit_w, g.pointer_x, g.pointer_y, b->hit_user) == HIT_DRAG;
+            if (b->hit_menu)
+            {
+                xdg_toplevel_show_window_menu(b->toplevel, g.seat, serial, g.pointer_x, g.pointer_y);
+                return;
+            }
+        }
+        else if (b->hit_menu)
+        {
+            b->hit_menu = false;
             return;
         }
     }

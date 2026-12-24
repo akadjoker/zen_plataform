@@ -189,6 +189,9 @@ static HitTestResult hit_cb(PlatformWindow *w, int x, int y, void *user)
     return HIT_NORMAL;
 }
 
+static unsigned int g_button = Button1;
+static Time g_time = CurrentTime;
+
 static void send_button(PlatformWindow *w, int x, int y, bool down)
 {
     XButtonEvent e;
@@ -197,12 +200,12 @@ static void send_button(PlatformWindow *w, int x, int y, bool down)
     e.display = g_dpy;
     e.window = xwin(w);
     e.root = DefaultRootWindow(g_dpy);
-    e.time = CurrentTime;
+    e.time = g_time;
     e.x = x;
     e.y = y;
     e.x_root = x;
     e.y_root = y;
-    e.button = Button1;
+    e.button = g_button;
     e.same_screen = True;
     if (!down)
         e.state = Button1Mask;
@@ -252,6 +255,118 @@ static void test_hit_test(PlatformWindow *w)
     CHECK(count_buttons(w) == 1 || mouse_button_down(w, MOUSE_LEFT));
     send_button(w, 50, 10, false);
     settle(w);
+}
+
+static Display *g_watch; /* a connection of the test's own: the platform reads everything that comes to its one */
+
+/* What the window sent to the root window with this type since the last look; the last one in `out`. */
+static int root_messages(const char *name, XClientMessageEvent *out)
+{
+    Atom type = XInternAtom(g_dpy, name, False);
+    int n = 0;
+    XEvent ev;
+    XSync(g_dpy, False);
+    XSync(g_watch, False);
+    while (XCheckTypedEvent(g_watch, ClientMessage, &ev))
+        if (ev.xclient.message_type == type)
+        {
+            n++;
+            if (out)
+                *out = ev.xclient;
+        }
+    return n;
+}
+
+static void press_at(PlatformWindow *w, int x, int y, Time t)
+{
+    g_time = t;
+    send_button(w, x, y, true);
+    send_button(w, x, y, false);
+    settle(w);
+}
+
+/* The title bar of the application's own behaves as the system's: double press, window menu. */
+static void test_title_bar(PlatformWindow *w)
+{
+    int calls = 0;
+    Window root = DefaultRootWindow(g_dpy);
+    XClientMessageEvent m;
+    g_watch = XOpenDisplay(DisplayString(g_dpy));
+    CHECK(g_watch != NULL);
+    if (!g_watch)
+        return;
+    XSelectInput(g_watch, root, SubstructureNotifyMask);
+    XSync(g_watch, False);
+    window_set_hit_test(w, hit_cb, &calls);
+    root_messages("_NET_WM_STATE", NULL);
+
+    press_at(w, 50, 10, 100); /* the window was made with a fixed size: it is not maximized */
+    press_at(w, 50, 10, 200);
+    CHECK(root_messages("_NET_WM_STATE", NULL) == 0);
+    window_set_size_limits(w, 0, 0, 0, 0);
+
+    press_at(w, 50, 10, 1000);
+    CHECK(root_messages("_NET_WM_STATE", NULL) == 0);
+    press_at(w, 51, 11, 1200);
+    CHECK(root_messages("_NET_WM_STATE", &m) == 1);
+    CHECK(m.window == xwin(w) && m.data.l[0] == 1);
+    CHECK((Atom)m.data.l[1] == XInternAtom(g_dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False));
+    press_at(w, 51, 11, 1300); /* the third press starts again */
+    CHECK(root_messages("_NET_WM_STATE", NULL) == 0);
+
+    press_at(w, 50, 10, 5000); /* too slow */
+    press_at(w, 50, 10, 5500);
+    CHECK(root_messages("_NET_WM_STATE", NULL) == 0);
+    press_at(w, 50, 10, 7000); /* too far */
+    press_at(w, 90, 10, 7100);
+    CHECK(root_messages("_NET_WM_STATE", NULL) == 0);
+    press_at(w, 50, 10, 9000); /* a press somewhere else between the two */
+    press_at(w, 50, 100, 9100);
+    press_at(w, 50, 10, 9200);
+    CHECK(root_messages("_NET_WM_STATE", NULL) == 0);
+
+    window_set_size_limits(w, 200, 150, 200, 150); /* fixed again */
+    press_at(w, 50, 10, 20000);
+    press_at(w, 50, 10, 20100);
+    CHECK(root_messages("_NET_WM_STATE", NULL) == 0);
+    window_set_size_limits(w, 0, 0, 0, 0);
+
+    /* The right button: the window's own where the window manager has no menu to show, else the window manager's. */
+    Atom supported = XInternAtom(g_dpy, "_NET_SUPPORTED", False), menu = XInternAtom(g_dpy, "_GTK_SHOW_WINDOW_MENU", False);
+    Atom was_type;
+    int was_format;
+    unsigned long n = 0, rest;
+    unsigned char *was = NULL;
+    XGetWindowProperty(g_dpy, root, supported, 0, 1, False, XA_ATOM, &was_type, &was_format, &n, &rest, &was);
+    if (was)
+        XFree(was);
+    if (n == 0) /* (no window manager: this test is one) */
+    {
+        g_button = Button3;
+        send_button(w, 50, 10, true);
+        send_button(w, 50, 10, false);
+        XSync(g_dpy, False);
+        window_begin_frame(w);
+        CHECK(count_buttons(w) == 2);
+        XChangeProperty(g_dpy, root, supported, XA_ATOM, 32, PropModeReplace, (unsigned char *)&menu, 1);
+        send_button(w, 50, 10, true);
+        send_button(w, 50, 10, false);
+        XSync(g_dpy, False);
+        window_begin_frame(w);
+        CHECK(count_buttons(w) == 0);
+        CHECK(root_messages("_GTK_SHOW_WINDOW_MENU", &m) == 1);
+        CHECK(m.window == xwin(w) && m.data.l[1] == 50 && m.data.l[2] == 10);
+        send_button(w, 50, 100, true); /* the client area keeps its right button */
+        send_button(w, 50, 100, false);
+        XSync(g_dpy, False);
+        window_begin_frame(w);
+        CHECK(count_buttons(w) == 2);
+        XDeleteProperty(g_dpy, root, supported);
+        g_button = Button1;
+    }
+    g_time = CurrentTime;
+    window_set_hit_test(w, NULL, NULL);
+    XCloseDisplay(g_watch);
 }
 
 /* ---- cursor images ---- */
@@ -369,6 +484,7 @@ int main(void)
     test_locks(w);
     test_kinds(w);
     test_hit_test(w);
+    test_title_bar(w);
     test_cursor_image(w);
     test_focus_hidden(w);
     window_destroy(w);

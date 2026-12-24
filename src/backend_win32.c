@@ -245,7 +245,7 @@ static void kind_styles(const WindowConfig *cfg, DWORD *framed, DWORD *frameless
     DWORD resize = cfg->resizable ? (WS_THICKFRAME | WS_MAXIMIZEBOX) : 0;
     *ex = 0;
     *start_frameless = cfg->undecorated;
-    *frameless = WS_POPUP | WS_MINIMIZEBOX | resize;
+    *frameless = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | resize; /* (WS_SYSMENU: the window menu, see window_menu) */
     switch (cfg->kind)
     {
     case WINDOW_KIND_DIALOG:
@@ -1346,6 +1346,41 @@ static void live_tick(BackendWindow *b)
     }
 }
 
+/* The monitor a window is on and the part of it that is not the taskbar. */
+static bool work_area(HWND hwnd, RECT *monitor, RECT *work)
+{
+    MONITORINFO info;
+    memset(&info, 0, sizeof info);
+    info.cbSize = sizeof info;
+    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info))
+        return false;
+    if (monitor)
+        *monitor = info.rcMonitor;
+    *work = info.rcWork;
+    return true;
+}
+
+/* The window menu (Restore, Move, Size, ...) of a window that draws its own title bar: the system shows it by itself only on
+   a caption of its own. The coordinates are the screen's. */
+static void window_menu(BackendWindow *b, int x, int y)
+{
+    HMENU menu = GetSystemMenu(b->hwnd, FALSE);
+    if (!menu)
+        return;
+    const LONG_PTR style = GetWindowLongPtrW(b->hwnd, GWL_STYLE);
+    const bool zoomed = IsZoomed(b->hwnd) != 0, sizes = (style & WS_THICKFRAME) != 0;
+    const struct
+    {
+        UINT item;
+        bool on;
+    } items[] = {{SC_RESTORE, zoomed}, {SC_MOVE, !zoomed}, {SC_SIZE, !zoomed && sizes}, {SC_MINIMIZE, true}, {SC_MAXIMIZE, !zoomed && sizes}};
+    for (size_t i = 0; i < sizeof items / sizeof items[0]; i++)
+        EnableMenuItem(menu, items[i].item, MF_BYCOMMAND | (items[i].on ? MF_ENABLED : MF_GRAYED));
+    UINT command = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, b->hwnd, NULL);
+    if (command)
+        PostMessageW(b->hwnd, WM_SYSCOMMAND, command, 0);
+}
+
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     BackendWindow *b = (BackendWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -1416,7 +1451,21 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
     }
     case WM_NCCALCSIZE:
         if (b->frameless && wparam)
-            return 0; /* the client area is the whole window */
+        {
+            /* The client area is the whole window; maximized, what of it is on the work area. */
+            RECT *client = &((NCCALCSIZE_PARAMS *)lparam)->rgrc[0], work, shown;
+            if (b->mode == WINDOW_WINDOWED && IsZoomed(hwnd) && work_area(hwnd, NULL, &work) &&
+                IntersectRect(&shown, client, &work))
+                *client = shown;
+            return 0;
+        }
+        break;
+    case WM_NCRBUTTONUP:
+        if (b->frameless && wparam == HTCAPTION)
+        {
+            window_menu(b, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+            return 0;
+        }
         break;
     case WM_NCHITTEST:
         if (b->hit_cb)
@@ -1580,6 +1629,16 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             adjust_rect(&rc, style, exstyle, hwnd);
             mmi->ptMaxTrackSize.x = rc.right - rc.left;
             mmi->ptMaxTrackSize.y = rc.bottom - rc.top;
+        }
+        /* A window with no caption is maximized over the taskbar, and one with a sizing border hangs out of the screen by
+           it: without a frame the window takes the work area of its monitor. */
+        RECT monitor, work;
+        if (b->frameless && b->mode == WINDOW_WINDOWED && work_area(hwnd, &monitor, &work))
+        {
+            mmi->ptMaxPosition.x = work.left - monitor.left;
+            mmi->ptMaxPosition.y = work.top - monitor.top;
+            mmi->ptMaxSize.x = work.right - work.left;
+            mmi->ptMaxSize.y = work.bottom - work.top;
         }
         return 0;
     }
@@ -2249,12 +2308,12 @@ void backend_set_mode(BackendWindow *b, WindowMode mode, int monitor)
 
     if (mode == WINDOW_WINDOWED)
     {
+        b->mode = WINDOW_WINDOWED; /* (first: maximizing below asks for the size) */
         SetWindowLongPtrW(b->hwnd, GWL_STYLE, (LONG_PTR)(b->saved_style | WS_VISIBLE));
         SetWindowPos(b->hwnd, HWND_NOTOPMOST, b->saved_rect.left, b->saved_rect.top, b->saved_rect.right - b->saved_rect.left,
                      b->saved_rect.bottom - b->saved_rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
         if (b->saved_maximized)
             ShowWindow(b->hwnd, SW_MAXIMIZE);
-        b->mode = WINDOW_WINDOWED;
         return;
     }
 

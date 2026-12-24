@@ -1203,6 +1203,12 @@ static bool hit_test_button(BackendWindow *b, NSEvent *event, bool down)
     b->hit_press = true;
     if (r == HIT_DRAG)
     {
+        /* (the second press of a double press; zoom: puts a zoomed window back) */
+        if ([event clickCount] == 2 && ([b->window styleMask] & NSWindowStyleMaskResizable))
+        {
+            [b->window zoom:nil];
+            return true;
+        }
         [b->window performWindowDragWithEvent:event];
         return true;
     }

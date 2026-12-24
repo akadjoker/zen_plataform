@@ -15,6 +15,7 @@
 #include "mime_util.h"
 #include "preedit.h"
 #include "gamepad_internal.h"
+#include "title_click.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -241,6 +242,8 @@ struct BackendWindow
     PlatformWindow *hit_w;
     void *hit_user;
     bool hit_press;                /* a press was handed to the window manager */
+    bool hit_menu;                 /* the same for the right button: the window menu */
+    TitleClick title_click;
     int hit_cursor;                /* resize cursor showing from the hit test, or -1 */
     Cursor hidden_cursor;
     bool grabbed;  /* MOUSE_MODE_CAPTURED holds the pointer */
@@ -1755,17 +1758,83 @@ static int hit_cursor_for(HitTestResult r)
     }
 }
 
+/* A fixed size is said to the window manager as equal limits. */
+static bool can_maximize(BackendWindow *b)
+{
+    XSizeHints hints;
+    long supplied;
+    if (!XGetWMNormalHints(g.dpy, b->win, &hints, &supplied))
+        return true;
+    return !((hints.flags & PMinSize) && (hints.flags & PMaxSize) && hints.min_width == hints.max_width &&
+             hints.min_height == hints.max_height);
+}
+
+static bool wm_supports(Atom what)
+{
+    Atom type;
+    int format;
+    unsigned long count = 0, rest;
+    unsigned char *data = NULL;
+    bool found = false;
+    if (XGetWindowProperty(g.dpy, g.root, XInternAtom(g.dpy, "_NET_SUPPORTED", False), 0, 4096, False, XA_ATOM, &type,
+                           &format, &count, &rest, &data) == Success &&
+        data && type == XA_ATOM && format == 32)
+        for (unsigned long i = 0; i < count && !found; i++)
+            found = ((Atom *)data)[i] == what;
+    if (data)
+        XFree(data);
+    return found;
+}
+
+/* The window menu, at the pointer. False when the window manager has no way to be asked for it. */
+static bool show_window_menu(BackendWindow *b, const XEvent *ev)
+{
+    Atom show = XInternAtom(g.dpy, "_GTK_SHOW_WINDOW_MENU", False);
+    if (!wm_supports(show))
+        return false;
+    XUngrabPointer(g.dpy, CurrentTime);
+    XEvent m;
+    memset(&m, 0, sizeof m);
+    m.xclient.type = ClientMessage;
+    m.xclient.window = b->win;
+    m.xclient.message_type = show;
+    m.xclient.format = 32;
+    m.xclient.data.l[0] = 2; /* the core pointer */
+    m.xclient.data.l[1] = ev->xbutton.x_root;
+    m.xclient.data.l[2] = ev->xbutton.y_root;
+    XSendEvent(g.dpy, g.root, False, SubstructureNotifyMask | SubstructureRedirectMask, &m);
+    XFlush(g.dpy);
+    return true;
+}
+
 /* Returns true when the press was taken by the window manager. A press that came
    from XSendEvent is consumed too but not forwarded: it is not a real button
    press, and the window manager would wait for a release that never comes. */
 static bool hit_press(BackendWindow *b, const XEvent *ev)
 {
-    if (!b->hit_cb || ev->xbutton.button != Button1)
+    if (!b->hit_cb || (ev->xbutton.button != Button1 && ev->xbutton.button != Button3))
         return false;
     HitTestResult r = b->hit_cb(b->hit_w, ev->xbutton.x, ev->xbutton.y, b->hit_user);
+    if (ev->xbutton.button == Button3)
+    {
+        title_click_cancel(&b->title_click);
+        return b->hit_menu = r == HIT_DRAG && show_window_menu(b, ev);
+    }
+    if (r != HIT_DRAG)
+        title_click_cancel(&b->title_click);
     if (r == HIT_NORMAL)
         return false;
     b->hit_press = true;
+    if (r == HIT_DRAG && title_click_press(&b->title_click, (uint32_t)ev->xbutton.time, ev->xbutton.x, ev->xbutton.y) &&
+        can_maximize(b))
+    {
+        if (b->maximized)
+            backend_restore(b);
+        else
+            backend_maximize(b);
+        XFlush(g.dpy);
+        return true;
+    }
     if (ev->xbutton.send_event)
         return true;
 
@@ -2244,7 +2313,10 @@ static void process_event(BackendWindow *b, XEvent *ev)
     case ButtonPress:
         /* A new press means the one the window manager took (a title-bar drag) is over, whether or not the release
            ever came back to this window: the flag must not swallow the release of this one. */
-        b->hit_press = false;
+        if (ev->xbutton.button == Button1)
+            b->hit_press = false;
+        else if (ev->xbutton.button == Button3)
+            b->hit_menu = false;
         if (hit_press(b, ev))
             break;
         handle_button(b, ev, true);
@@ -2253,6 +2325,11 @@ static void process_event(BackendWindow *b, XEvent *ev)
         if (b->hit_press && ev->xbutton.button == Button1)
         {
             b->hit_press = false; /* the release of a press the window manager took */
+            break;
+        }
+        if (b->hit_menu && ev->xbutton.button == Button3)
+        {
+            b->hit_menu = false;
             break;
         }
         handle_button(b, ev, false);

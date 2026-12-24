@@ -1033,6 +1033,10 @@ extern "C"
        resize by: it calls the function with the pointer position in window
        coordinates, and the answer makes the window manager drag or resize the window
        there. Presses on those parts are not delivered to the application.
+       A HIT_DRAG part behaves as the title bar of the system: a double press maximizes
+       the window or restores it (when it can be resized), and the right button opens
+       the window menu where the system has one to show (elsewhere, some X11 window
+       managers and macOS, the right press is delivered as usual).
        HIT_NORMAL (the default) is the ordinary client area. Pass NULL to remove it. */
     typedef enum
     {
