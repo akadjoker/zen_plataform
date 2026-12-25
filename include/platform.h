@@ -1567,6 +1567,10 @@ extern "C"
     PLATFORM_API bool fs_create_directory(const char *path);             /* recursive, idempotent */
     PLATFORM_API bool fs_remove_path(const char *path);                  /* a file or an empty directory */
     PLATFORM_API bool fs_rename_path(const char *from, const char *to);  /* replaces an existing file */
+    /* A file or a folder with what is in it goes to the trash of the system, from where the user can bring it back:
+       the Trash of freedesktop.org (also the one of the disk the file is on), the Recycle Bin, the Trash of macOS.
+       False, with nothing deleted, where there is none or it cannot take it; Android and the web have none. */
+    PLATFORM_API bool path_trash(const char *path);
 
     /* Calls cb with the full path of every entry; returning false from cb stops
        early and is not an error. Recursion does not follow symlinks. */
