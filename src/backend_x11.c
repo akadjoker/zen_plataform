@@ -289,6 +289,7 @@ static int translate_keysym(KeySym ks)
     case XK_semicolon:
         return KEY_SEMICOLON;
     case XK_equal:
+    case XK_plus: /* its key on the layouts that have it unshifted (pt, de, es): that of = and + */
         return KEY_EQUAL;
     case XK_bracketleft:
         return KEY_LEFT_BRACKET;

@@ -747,6 +747,7 @@ static int translate_keysym(xkb_keysym_t ks)
     case XKB_KEY_semicolon:
         return KEY_SEMICOLON;
     case XKB_KEY_equal:
+    case XKB_KEY_plus: /* its key on the layouts that have it unshifted (pt, de, es): that of = and + */
         return KEY_EQUAL;
     case XKB_KEY_bracketleft:
         return KEY_LEFT_BRACKET;
