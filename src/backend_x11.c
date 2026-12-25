@@ -495,6 +495,17 @@ static void glx_load(void)
     g.swap_sgi = (glXSwapIntervalSGIProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalSGI");
 }
 
+/* The compositor blends a window of depth 32 with what is behind it wherever the program leaves alpha below one. A
+   window that did not ask for alpha takes the screen's depth; where a driver has none of it, whatever there is. */
+static int visual_score(const XVisualInfo *vi, const GLConfig *gl)
+{
+    if (gl->alpha)
+        return vi->depth == 32 ? 2 : 1;
+    if (vi->depth == DefaultDepth(g.dpy, g.screen))
+        return 3;
+    return vi->depth != 32 ? 2 : 1;
+}
+
 static GLXFBConfig choose_fbconfig(const GLConfig *gl)
 {
     glx_load();
@@ -503,7 +514,7 @@ static GLXFBConfig choose_fbconfig(const GLConfig *gl)
         GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
         GLX_RENDER_TYPE, GLX_RGBA_BIT,
         GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
-        GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, 8,
+        GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, gl->alpha ? 8 : 0,
         GLX_DEPTH_SIZE, 24, GLX_STENCIL_SIZE, 8,
         GLX_DOUBLEBUFFER, True,
         GLX_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
@@ -516,10 +527,25 @@ static GLXFBConfig choose_fbconfig(const GLConfig *gl)
     {
         if (configs)
             XFree(configs);
-        error_set("no framebuffer configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        error_set("no framebuffer configuration with %s, depth 24, stencil 8 and %d samples", gl->alpha ? "RGBA8" : "RGB8",
+                  gl->msaa);
         return NULL;
     }
     GLXFBConfig chosen = configs[0];
+    int best = 0;
+    for (int i = 0; i < count; i++)
+    {
+        XVisualInfo *vi = glXGetVisualFromFBConfig(g.dpy, configs[i]);
+        if (!vi)
+            continue;
+        const int score = visual_score(vi, gl);
+        XFree(vi);
+        if (score > best)
+        {
+            best = score;
+            chosen = configs[i];
+        }
+    }
     XFree(configs);
     return chosen;
 }
@@ -660,19 +686,20 @@ static EGLConfig egl_choose_config(const GLConfig *gl, XVisualInfo **out_vi)
     const EGLint attribs[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, renderable,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, gl->alpha ? 8 : 0,
         EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
         EGL_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
         EGL_SAMPLES, gl->msaa > 0 ? gl->msaa : 0,
         EGL_NONE};
-    EGLConfig configs[64];
+    EGLConfig configs[256];
     EGLint count = 0;
-    if (!eglChooseConfig(g.egl, attribs, configs, 64, &count) || count <= 0)
+    if (!eglChooseConfig(g.egl, attribs, configs, 256, &count) || count <= 0)
     {
-        error_set("no EGL configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        error_set("no EGL configuration with %s, depth 24, stencil 8 and %d samples", gl->alpha ? "RGBA8" : "RGB8", gl->msaa);
         return NULL;
     }
     EGLConfig chosen = NULL;
+    int best = 0;
     for (EGLint i = 0; i < count; i++)
     {
         EGLint id = 0;
@@ -685,14 +712,14 @@ static EGLConfig egl_choose_config(const GLConfig *gl, XVisualInfo **out_vi)
         XVisualInfo *vi = XGetVisualInfo(g.dpy, VisualIDMask | VisualScreenMask, &tmpl, &n);
         if (!vi || n <= 0)
             continue;
-        if (vi->class == TrueColor && (!*out_vi || (vi->depth == DefaultDepth(g.dpy, g.screen) && (*out_vi)->depth != vi->depth)))
+        const int score = visual_score(vi, gl);
+        if (vi->class == TrueColor && score > best)
         {
             if (*out_vi)
                 XFree(*out_vi);
             *out_vi = vi;
+            best = score;
             chosen = configs[i];
-            if (vi->depth == DefaultDepth(g.dpy, g.screen))
-                break;
         }
         else
             XFree(vi);

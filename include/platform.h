@@ -74,8 +74,8 @@ extern "C"
 
     /* Zero means default: 3.3 core on desktop, ES 3.0 on web and android, no MSAA,
        no debug, no alpha channel. The framebuffer has 24-bit depth, 8-bit stencil
-       and double buffering, and RGBA8 where alpha is set (Wayland and Android ask for
-       the channel only then; the other platforms always have it). A request the platform cannot satisfy makes
+       and double buffering, and RGBA8 where alpha is set (X11, Wayland and Android
+       ask for the channel only then; the other platforms always have it). A request the platform cannot satisfy makes
        window_create fail (see platform_get_error); it is never downgraded.
        debug is ignored on the web.
 
