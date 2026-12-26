@@ -3039,6 +3039,18 @@ void backend_make_current_on(BackendWindow *target, BackendWindow *context)
 
 /* Presents what the context that draws to this window has drawn; a window nothing draws to (its context went to another
    window) has nothing to present. */
+int backend_buffer_age(BackendWindow *b)
+{
+    (void)b;
+    return 0;
+}
+
+void backend_swap_damage(BackendWindow *b, int x, int y, int w, int h)
+{
+    (void)x, (void)y, (void)w, (void)h;
+    backend_swap(b);
+}
+
 void backend_swap(BackendWindow *b)
 {
     if (b->render != RENDER_GL || !b->gl_drawer)

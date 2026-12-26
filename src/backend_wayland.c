@@ -151,6 +151,8 @@ static struct
 
     EGLDisplay egl;
     bool egl_create_context; /* version and profile attributes: EGL 1.5 or the KHR extension */
+    bool egl_buffer_age;     /* EGL_EXT_buffer_age */
+    PFNEGLSWAPBUFFERSWITHDAMAGEEXTPROC egl_swap_damage; /* or the KHR one, the same call; NULL: none */
     bool lost;               /* the connection broke; the close event was sent */
 
     BackendWindow *windows; /* every window, to find the one a surface belongs to */
@@ -479,6 +481,13 @@ bool backend_init(void)
     }
     g.egl_create_context = major > 1 || minor >= 5 ||
                            has_word(eglQueryString(g.egl, EGL_EXTENSIONS), "EGL_KHR_create_context");
+    const char *egl_ext = eglQueryString(g.egl, EGL_EXTENSIONS);
+    g.egl_buffer_age = has_word(egl_ext, "EGL_EXT_buffer_age");
+    g.egl_swap_damage = NULL;
+    if (has_word(egl_ext, "EGL_KHR_swap_buffers_with_damage"))
+        g.egl_swap_damage = (PFNEGLSWAPBUFFERSWITHDAMAGEEXTPROC)eglGetProcAddress("eglSwapBuffersWithDamageKHR");
+    else if (has_word(egl_ext, "EGL_EXT_swap_buffers_with_damage"))
+        g.egl_swap_damage = (PFNEGLSWAPBUFFERSWITHDAMAGEEXTPROC)eglGetProcAddress("eglSwapBuffersWithDamageEXT");
     return true;
 }
 
@@ -3025,7 +3034,7 @@ bool backend_frame_ready(BackendWindow *b)
     return false;
 }
 
-void backend_swap(BackendWindow *b)
+static void swap(BackendWindow *b, const EGLint *damage)
 {
     if (b->render != RENDER_GL || !b->visible)
         return;
@@ -3045,7 +3054,29 @@ void backend_swap(BackendWindow *b)
         }
     }
     decor_flush(b);
-    eglSwapBuffers(g.egl, b->egl_surface);
+    if (damage && g.egl_swap_damage)
+        g.egl_swap_damage(g.egl, b->egl_surface, (EGLint *)damage, 1);
+    else
+        eglSwapBuffers(g.egl, b->egl_surface);
+}
+
+void backend_swap(BackendWindow *b)
+{
+    swap(b, NULL);
+}
+
+int backend_buffer_age(BackendWindow *b)
+{
+    EGLint age = 0;
+    if (b->render != RENDER_GL || !b->visible || !g.egl_buffer_age || !eglQuerySurface(g.egl, b->egl_surface, EGL_BUFFER_AGE_EXT, &age))
+        return 0;
+    return age;
+}
+
+void backend_swap_damage(BackendWindow *b, int x, int y, int w, int h)
+{
+    const EGLint rect[4] = {x, y, w, h};
+    swap(b, rect);
 }
 
 void backend_make_current(BackendWindow *b)

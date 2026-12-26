@@ -37,6 +37,8 @@ bool backend_wait_events(int64_t timeout_ns);
 void backend_wake(void);
 
 void backend_swap(BackendWindow *b);
+int backend_buffer_age(BackendWindow *b);                                /* 0: unknown */
+void backend_swap_damage(BackendWindow *b, int x, int y, int w, int h); /* pixels, origin bottom left */
 bool backend_frame_ready(BackendWindow *b); /* a swap now would not wait for the display */
 
 /* geometry - two distinct sizes (see hi-DPI gotcha) */

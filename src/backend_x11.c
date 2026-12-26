@@ -162,6 +162,8 @@ static struct
     bool egl_tried;
     bool use_egl;
     bool egl_surfaceless;
+    bool egl_buffer_age;     /* EGL_EXT_buffer_age */
+    PFNEGLSWAPBUFFERSWITHDAMAGEEXTPROC egl_swap_damage; /* or the KHR one, the same call; NULL: none */
     EGLDisplay egl;
 
     Cursor cursors[CURSOR_COUNT]; /* created on first use, shared by every window */
@@ -635,6 +637,12 @@ static bool egl_load(void)
     }
     g.egl = d;
     g.egl_surfaceless = word_in(ext, "EGL_KHR_surfaceless_context");
+    g.egl_buffer_age = word_in(ext, "EGL_EXT_buffer_age");
+    g.egl_swap_damage = NULL;
+    if (word_in(ext, "EGL_KHR_swap_buffers_with_damage"))
+        g.egl_swap_damage = (PFNEGLSWAPBUFFERSWITHDAMAGEEXTPROC)eglGetProcAddress("eglSwapBuffersWithDamageKHR");
+    else if (word_in(ext, "EGL_EXT_swap_buffers_with_damage"))
+        g.egl_swap_damage = (PFNEGLSWAPBUFFERSWITHDAMAGEEXTPROC)eglGetProcAddress("eglSwapBuffersWithDamageEXT");
     g.use_egl = true;
     return true;
 }
@@ -3084,6 +3092,25 @@ void backend_swap(BackendWindow *b)
         else
             glXSwapBuffers(g.dpy, b->win);
     }
+}
+
+int backend_buffer_age(BackendWindow *b)
+{
+    EGLint age = 0;
+    if (b->render != RENDER_GL || g.io_lost || !g.use_egl || !g.egl_buffer_age || !eglQuerySurface(g.egl, b->egls, EGL_BUFFER_AGE_EXT, &age))
+        return 0;
+    return age;
+}
+
+void backend_swap_damage(BackendWindow *b, int x, int y, int w, int h)
+{
+    if (b->render == RENDER_GL && !g.io_lost && g.use_egl && g.egl_swap_damage)
+    {
+        EGLint rect[4] = {x, y, w, h};
+        g.egl_swap_damage(g.egl, b->egls, rect, 1);
+    }
+    else
+        backend_swap(b);
 }
 
 /* ========================================================================== */

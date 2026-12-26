@@ -1212,6 +1212,20 @@ void window_swap(PlatformWindow *w)
     scope_leave();
 }
 
+int window_buffer_age(PlatformWindow *w)
+{
+    return w ? backend_buffer_age(w->b) : 0;
+}
+
+void window_swap_damage(PlatformWindow *w, int x, int y, int width, int height)
+{
+    if (!w)
+        return;
+    g_depth++; /* as window_swap */
+    backend_swap_damage(w->b, x, y, width, height);
+    scope_leave();
+}
+
 bool window_frame_ready(PlatformWindow *w)
 {
     if (!w)

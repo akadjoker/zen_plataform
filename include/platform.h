@@ -435,6 +435,12 @@ extern "C"
        top of each frame when driving the loop manually. */
     PLATFORM_API void window_begin_frame(PlatformWindow *w);
     PLATFORM_API void window_swap(PlatformWindow *w);
+    /* For drawing only what changed. window_buffer_age: how many swaps ago the buffer that is drawn now was shown (1: it still holds
+       the last frame), 0: unknown, all of it must be drawn (EGL_EXT_buffer_age; 0 on the backends without it). Ask with the
+       window's context current, before drawing. window_swap_damage: a swap that says which part differs from the last frame, in
+       pixels, origin at the bottom left; the whole buffer must be right all the same. Without the extension it is window_swap. */
+    PLATFORM_API int window_buffer_age(PlatformWindow *w);
+    PLATFORM_API void window_swap_damage(PlatformWindow *w, int x, int y, int width, int height);
     /* Whether the display has taken the last frame and wants another: window_swap would not wait. False only with vsync on, where
        the backend knows (Wayland: until the compositor's frame callback; a covered or minimized window gets none, and is ready
        once a second). A loop with other work than drawing asks before it draws, does that work meanwhile, and sleeps in

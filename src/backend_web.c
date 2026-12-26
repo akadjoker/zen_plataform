@@ -861,6 +861,18 @@ void backend_make_current_on(BackendWindow *target, BackendWindow *context)
         backend_make_current(context);
 }
 
+int backend_buffer_age(BackendWindow *b)
+{
+    (void)b;
+    return 0;
+}
+
+void backend_swap_damage(BackendWindow *b, int x, int y, int w, int h)
+{
+    (void)x, (void)y, (void)w, (void)h;
+    backend_swap(b);
+}
+
 bool backend_frame_ready(BackendWindow *b)
 {
     (void)b;
