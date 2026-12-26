@@ -1113,6 +1113,94 @@ static void test_focus_away_held(PlatformWindow *w)
     CHECK(down_frames(w, KEY_S, 30) == 0);
 }
 
+/* A press that reaches the pump after the window lost the focus (the input method handing a key back late, one it was
+   not recognised as a copy of) must not put the key down: nothing would ever release it. */
+static void test_late_press_unfocused(PlatformWindow *w)
+{
+    KeyCode kw = XKeysymToKeycode(g_dpy, XK_w);
+    Display *wd = window_native_handle(w, NATIVE_DISPLAY);
+    window_text_input_stop(w);
+    drain(w);
+    fake_key(g_dpy, kw, true);
+    window_begin_frame(w);
+    CHECK(key_down(w, KEY_W));
+    focus_to(w, g_other);
+    drain(w);
+    CHECK(!key_down(w, KEY_W));
+
+    XEvent late;
+    memset(&late, 0, sizeof late);
+    late.xkey.type = KeyPress;
+    late.xkey.serial = LastKnownRequestProcessed(wd);
+    late.xkey.display = wd;
+    late.xkey.window = g_win;
+    late.xkey.root = DefaultRootWindow(wd);
+    late.xkey.same_screen = True;
+    late.xkey.keycode = kw;
+    XPutBackEvent(wd, &late);
+    CHECK(down_frames(w, KEY_W, 30) == 0);
+    CHECK(!window_is_focused(w));
+
+    focus_to(w, g_win);
+    CHECK(down_frames(w, KEY_W, 10) == 10); /* still held: the server's keymap says so */
+    fake_key(g_dpy, kw, false);
+    window_begin_frame(w);
+    CHECK(key_released(w, KEY_W));
+    focus_to(w, g_other);
+    drain(w);
+    CHECK(!key_down(w, KEY_W));
+    focus_to(w, g_win);
+    window_text_input_start(w);
+}
+
+/* A long frame with a lot of typing in it and the focus gone at its end: the input method sends all those keys back
+   after the loss. Each one is reported once, and none of them stays down. */
+static void test_long_frame_then_focus_away(PlatformWindow *w)
+{
+    enum
+    {
+        TAPS = 70
+    };
+    KeyCode kw = XKeysymToKeycode(g_dpy, XK_w), ks = XKeysymToKeycode(g_dpy, XK_s);
+    window_text_input_start(w);
+    drain(w);
+    fake_key(g_dpy, ks, true); /* held, and pressed before every other key of the frame */
+    for (int i = 0; i < TAPS; i++)
+    {
+        XTestFakeKeyEvent(g_dpy, kw, True, 0);
+        XTestFakeKeyEvent(g_dpy, kw, False, 0);
+    }
+    XSync(g_dpy, False);
+    time_sleep(200);
+    XSetInputFocus(g_dpy, g_other, RevertToParent, CurrentTime);
+    XSync(g_dpy, False);
+    int presses = 0, chars = 0, stuck = 0;
+    Event ev;
+    for (int quiet = 0; quiet < 60; quiet++) /* until the input method has nothing more to send back */
+    {
+        window_begin_frame(w);
+        while (poll_event(w, &ev))
+        {
+            quiet = 0;
+            presses += ev.type == EVENT_KEY && ev.data.key.down && ev.data.key.key == KEY_W;
+            chars += ev.type == EVENT_CHAR && ev.data.codepoint == 'w';
+        }
+        if (!window_is_focused(w))
+            stuck += key_down(w, KEY_W) || key_down(w, KEY_S);
+        time_sleep(5);
+    }
+    if (presses != TAPS || chars != TAPS || stuck)
+        printf("  %d taps in one frame: %d presses, %d characters, a key down in %d unfocused frames\n", TAPS, presses,
+               chars, stuck);
+    CHECK(!window_is_focused(w));
+    CHECK(presses == TAPS);
+    CHECK(chars == TAPS);
+    CHECK(stuck == 0);
+    fake_key(g_dpy, ks, false);
+    focus_to(w, g_win);
+    CHECK(down_frames(w, KEY_S, 10) == 0);
+}
+
 static void test_held_through_changes(PlatformWindow *w)
 {
     KeyCode up = XKeysymToKeycode(g_dpy, XK_Up);
@@ -1695,6 +1783,8 @@ int main(void)
             test_mouse_motion(w);
             test_mouse_captured(w);
             test_focus_away_held(w);
+            test_late_press_unfocused(w);
+            test_long_frame_then_focus_away(w);
             test_held_through_changes(w);
             test_many_and_long(w);
             test_mouse_drag_and_bursts(w);

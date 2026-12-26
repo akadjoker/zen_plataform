@@ -212,8 +212,8 @@ struct BackendWindow
         unsigned keycode;
         unsigned long serial;
         Time time;
-    } im_taken[64];
-    int im_taken_next;
+    } *im_taken; /* grows: a long frame hands the method every key of it before the first one comes back */
+    int im_taken_cap, im_taken_next;
     int im_taken_live; /* how many im_taken entries are not yet matched: 0 lets im_copy skip the scan */
     unsigned long kc_serial[256];
     bool key_early;
@@ -233,6 +233,7 @@ struct BackendWindow
     int pos_x, pos_y;
     int saved_x, saved_y, saved_w, saved_h; /* restore from fullscreen */
     bool focused, minimized, maximized, visible, hovered;
+    bool focus_lost; /* a FocusOut came after the last FocusIn */
 
     int cursor_mode; /* MOUSE_MODE_* */
     Cursor active_cursor;
@@ -1489,6 +1490,7 @@ void backend_destroy(BackendWindow *b)
             break;
         }
     free(b->pending);
+    free(b->im_taken);
     xdnd_free_drop(b);
     if (b->hidden_cursor)
         XFreeCursor(g.dpy, b->hidden_cursor);
@@ -2096,12 +2098,13 @@ static void release_pointer(BackendWindow *b)
 /* An entry the input method never sent back (the local method takes a dead key and composes a new event of its own,
    keycode 0) stays in im_taken; one older than this, in server milliseconds, is dropped so the scan can be skipped. */
 #define IM_TAKEN_STALE_MS 10000u
+#define IM_TAKEN_MAX 4096
 
 /* im_copy without its bookkeeping: whether the event is the method's copy of a key already reported. */
 static bool im_is_copy(const BackendWindow *b, const XEvent *ev)
 {
     if (b->im_taken_live)
-        for (int i = 0; i < (int)(sizeof b->im_taken / sizeof b->im_taken[0]); i++)
+        for (int i = 0; i < b->im_taken_cap; i++)
             if (b->im_taken[i].type == ev->type && b->im_taken[i].keycode == ev->xkey.keycode &&
                 b->im_taken[i].serial == ev->xany.serial && b->im_taken[i].time == ev->xkey.time)
                 return true;
@@ -2112,7 +2115,7 @@ static bool im_copy(BackendWindow *b, const XEvent *ev)
 {
     if (b->im_taken_live)
     {
-        for (int i = 0; i < (int)(sizeof b->im_taken / sizeof b->im_taken[0]); i++)
+        for (int i = 0; i < b->im_taken_cap; i++)
         {
             if (!b->im_taken[i].type)
                 continue;
@@ -2136,18 +2139,51 @@ static bool im_copy(BackendWindow *b, const XEvent *ev)
 
 static void process_event(BackendWindow *b, XEvent *ev);
 
+/* A free entry of im_taken, or -1 without memory for the first ones. */
+static int im_taken_slot(BackendWindow *b)
+{
+    if (b->im_taken_live == b->im_taken_cap && b->im_taken_cap < IM_TAKEN_MAX)
+    {
+        int cap = b->im_taken_cap ? b->im_taken_cap * 2 : 64;
+        void *grown = realloc(b->im_taken, (size_t)cap * sizeof *b->im_taken);
+        if (grown)
+        {
+            b->im_taken = grown;
+            memset(b->im_taken + b->im_taken_cap, 0, (size_t)(cap - b->im_taken_cap) * sizeof *b->im_taken);
+            b->im_taken_next = b->im_taken_cap;
+            b->im_taken_cap = cap;
+        }
+    }
+    for (int n = 0; n < b->im_taken_cap; n++)
+    {
+        int i = (b->im_taken_next + n) % b->im_taken_cap;
+        if (!b->im_taken[i].type)
+        {
+            b->im_taken_next = (i + 1) % b->im_taken_cap;
+            return i;
+        }
+    }
+    if (!b->im_taken_cap)
+        return -1;
+    int i = b->im_taken_next; /* full and not growing: the next one in turn makes room */
+    b->im_taken_next = (i + 1) % b->im_taken_cap;
+    return i;
+}
+
 static void key_early(BackendWindow *b, XEvent *ev)
 {
     if (ev->xkey.keycode == 0 || ev->xkey.keycode >= 256)
         return;
-    int i = b->im_taken_next;
-    b->im_taken_next = (i + 1) % (int)(sizeof b->im_taken / sizeof b->im_taken[0]);
-    if (!b->im_taken[i].type)
-        b->im_taken_live++;
-    b->im_taken[i].type = ev->type;
-    b->im_taken[i].keycode = ev->xkey.keycode;
-    b->im_taken[i].serial = ev->xany.serial;
-    b->im_taken[i].time = ev->xkey.time;
+    int i = im_taken_slot(b);
+    if (i >= 0)
+    {
+        if (!b->im_taken[i].type)
+            b->im_taken_live++;
+        b->im_taken[i].type = ev->type;
+        b->im_taken[i].keycode = ev->xkey.keycode;
+        b->im_taken[i].serial = ev->xany.serial;
+        b->im_taken[i].time = ev->xkey.time;
+    }
     b->key_early = true;
     process_event(b, ev);
     b->key_early = false;
@@ -2206,7 +2242,9 @@ static void process_event(BackendWindow *b, XEvent *ev)
     }
 
     case KeyPress:
-        if (ev->xkey.keycode == 0 || (!b->key_early && im_copy(b, ev)))
+        /* A press after the focus left is the input method being late with a key already dropped: text only. A window
+           never told of a focus change still gets its keys (focus following the pointer). */
+        if (ev->xkey.keycode == 0 || (!b->key_early && (im_copy(b, ev) || (b->focus_lost && !ev->xkey.send_event))))
         {
             /* keycode 0 is what the input method puts back once it has composed a character; one sent by another
                client (XSendEvent) is not that, and Xlib reads a composed string that is not there for it */
@@ -2319,6 +2357,7 @@ static void process_event(BackendWindow *b, XEvent *ev)
         if (ev->type == FocusOut && ev->xfocus.detail == NotifyInferior)
             break;
         b->focused = ev->type == FocusIn;
+        b->focus_lost = !b->focused;
         if (b->focused && g.lock_valid)
             lock_refresh(); /* a lock changed while no window had the focus is read again: belt and braces over the events */
         if (!b->focused)
