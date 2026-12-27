@@ -2705,6 +2705,23 @@ static void handle_xi_touch(BackendWindow *b, const XIDeviceEvent *de)
    a lost release is believed 0.3 s after the server first says so, and is then found within 0.1 s of that. */
 #define STUCK_KEY_INTERVAL 0.1
 
+static Bool see_key_event(Display *display, XEvent *ev, XPointer found)
+{
+    (void)display;
+    if (ev->type == KeyPress || ev->type == KeyRelease)
+        *(bool *)found = true;
+    return False;
+}
+
+static bool key_event_waiting(void)
+{
+    XPending(g.dpy);
+    bool found = false;
+    XEvent ev;
+    XCheckIfEvent(g.dpy, &ev, see_key_event, (XPointer)&found);
+    return found;
+}
+
 static void sync_stuck_keys(BackendWindow *b)
 {
     if (!b->focused)
@@ -2712,7 +2729,7 @@ static void sync_stuck_keys(BackendWindow *b)
     bool any = false;
     for (int kc = 0; kc < 256 && !any; kc++)
         any = b->kc_down[kc];
-    if (!any || XPending(g.dpy))
+    if (!any || key_event_waiting())
         return;
     double asked = time_seconds();
     if (asked < b->stuck_next)
@@ -2720,7 +2737,7 @@ static void sync_stuck_keys(BackendWindow *b)
 
     char keymap[32];
     XQueryKeymap(g.dpy, keymap);
-    if (XPending(g.dpy)) /* something came in during the round trip: look again next frame */
+    if (key_event_waiting()) /* something came in during the round trip: look again next frame */
         return;
     b->stuck_next = asked + STUCK_KEY_INTERVAL;
 
