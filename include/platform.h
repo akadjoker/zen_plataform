@@ -74,8 +74,8 @@ extern "C"
 
     /* Zero means default: 3.3 core on desktop, ES 3.0 on web and android, no MSAA,
        no debug, no alpha channel. The framebuffer has 24-bit depth, 8-bit stencil
-       and double buffering, and RGBA8 where alpha is set (Wayland and Android ask for
-       the channel only then; the other platforms always have it). A request the platform cannot satisfy makes
+       and double buffering, and RGBA8 where alpha is set (X11, Wayland and Android
+       ask for the channel only then; the other platforms always have it). A request the platform cannot satisfy makes
        window_create fail (see platform_get_error); it is never downgraded.
        debug is ignored on the web.
 
@@ -700,6 +700,28 @@ extern "C"
        remembered, so the exit code can be read after is_running turns false. Safe
        to call from several threads. */
     PLATFORM_API int64_t process_spawn(const char *path, const char *const *args, int argc, bool open_console);
+    /* Like process_spawn (same session and process group, same id rules, same 128 records), but the child's stdout and
+       stderr go to one pipe and its stdin is empty (POSIX: /dev/null; Windows: no input handle), with no console window.
+       Read the output with process_read, a little each frame: nothing here blocks. The pipe is kept after the child ends,
+       until process_read has returned its end or the record is taken over by a newer child, so the last output can
+       still be read after process_is_running turns false. cwd is the child's working directory (NULL or "": the parent's); a
+       directory that cannot be entered makes the spawn fail on Windows and the child end at once on POSIX (a message in
+       its output, exit code 127), as a program that cannot be started does. Returns 0 on failure. */
+    PLATFORM_API int64_t process_spawn_capture(const char *path, const char *const *args, int argc, const char *cwd);
+    /* Takes up to capacity bytes of the captured output of a child process_spawn_capture started, without waiting.
+       Returns the number of bytes (> 0), 0 when there is nothing to read now (the child still has the pipe open), or -1
+       when the output is over (every writer has closed the pipe and what was left has been read), the id is unknown, or
+       the child was not started by process_spawn_capture. After -1 every call returns -1. */
+    PLATFORM_API int process_read(int64_t id, void *buffer, int capacity);
+    /* process_spawn_capture with the child's stdin open too: what process_write sends is what the child reads there. */
+    PLATFORM_API int64_t process_spawn_pipes(const char *path, const char *const *args, int argc, const char *cwd);
+    /* Sends up to size bytes to the stdin of a child process_spawn_pipes started, without waiting. Returns the bytes the
+       pipe took (fewer than size when it filled up: send the rest later), 0 when it is full now, or -1 when the child
+       closed its stdin or ended, process_close_input was called, or the child was not started by process_spawn_pipes.
+       A child that is gone raises no signal in the caller. */
+    PLATFORM_API int process_write(int64_t id, const void *data, int size);
+    /* The child reads the end of its input once it has read what was sent. False when it has no input open. */
+    PLATFORM_API bool process_close_input(int64_t id);
     PLATFORM_API bool process_is_running(int64_t id);
     /* -1 while the process runs or when the id is unknown. An id that no process id can be (0, negative, wider than the
        system's 32 bits) is unknown to every function here, and no process is touched. */
@@ -1011,6 +1033,10 @@ extern "C"
        resize by: it calls the function with the pointer position in window
        coordinates, and the answer makes the window manager drag or resize the window
        there. Presses on those parts are not delivered to the application.
+       A HIT_DRAG part behaves as the title bar of the system: a double press maximizes
+       the window or restores it (when it can be resized), and the right button opens
+       the window menu where the system has one to show (elsewhere, some X11 window
+       managers and macOS, the right press is delivered as usual).
        HIT_NORMAL (the default) is the ordinary client area. Pass NULL to remove it. */
     typedef enum
     {

@@ -1,5 +1,9 @@
 #include "platform.h"
 
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -263,6 +267,41 @@ static void test_one_context_two_windows(void)
     window_destroy(first);
 }
 
+static int window_depth(PlatformWindow *w)
+{
+    XWindowAttributes a = {0};
+    XGetWindowAttributes((Display *)window_native_handle(w, NATIVE_DISPLAY),
+                         (Window)(uintptr_t)window_native_handle(w, NATIVE_WINDOW), &a);
+    return a.depth;
+}
+
+/* A window of depth 32 lets the desktop show through wherever the program leaves alpha below one:
+   only a window that asked for alpha may be one. */
+static void test_alpha(void)
+{
+    const int msaa[2] = {0, 4};
+    for (int i = 0; i < 2; i++)
+    {
+        PlatformWindow *w = make((GLConfig){.msaa = msaa[i]});
+        CHECK(w != NULL || msaa[i]);
+        if (!w)
+            continue;
+        Display *dpy = (Display *)window_native_handle(w, NATIVE_DISPLAY);
+        CHECK(window_depth(w) == DefaultDepth(dpy, DefaultScreen(dpy)));
+        XVisualInfo vi;
+        const bool deep = XMatchVisualInfo(dpy, DefaultScreen(dpy), 32, TrueColor, &vi) != 0;
+        window_destroy(w);
+
+        w = make((GLConfig){.msaa = msaa[i], .alpha = true});
+        CHECK(w != NULL || msaa[i]);
+        if (!w)
+            continue;
+        /* With samples a GLX driver may have none of that depth. */
+        CHECK(!deep || msaa[i] || window_depth(w) == 32);
+        window_destroy(w);
+    }
+}
+
 int main(void)
 {
     if (!platform_init())
@@ -275,6 +314,7 @@ int main(void)
     test_profiles();
     test_debug();
     test_msaa();
+    test_alpha();
     test_failures();
     test_monitor_mouse();
     test_one_context_two_windows();

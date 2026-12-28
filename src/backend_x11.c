@@ -15,6 +15,7 @@
 #include "mime_util.h"
 #include "preedit.h"
 #include "gamepad_internal.h"
+#include "title_click.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -241,6 +242,8 @@ struct BackendWindow
     PlatformWindow *hit_w;
     void *hit_user;
     bool hit_press;                /* a press was handed to the window manager */
+    bool hit_menu;                 /* the same for the right button: the window menu */
+    TitleClick title_click;
     int hit_cursor;                /* resize cursor showing from the hit test, or -1 */
     Cursor hidden_cursor;
     bool grabbed;  /* MOUSE_MODE_CAPTURED holds the pointer */
@@ -492,6 +495,17 @@ static void glx_load(void)
     g.swap_sgi = (glXSwapIntervalSGIProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalSGI");
 }
 
+/* The compositor blends a window of depth 32 with what is behind it wherever the program leaves alpha below one. A
+   window that did not ask for alpha takes the screen's depth; where a driver has none of it, whatever there is. */
+static int visual_score(const XVisualInfo *vi, const GLConfig *gl)
+{
+    if (gl->alpha)
+        return vi->depth == 32 ? 2 : 1;
+    if (vi->depth == DefaultDepth(g.dpy, g.screen))
+        return 3;
+    return vi->depth != 32 ? 2 : 1;
+}
+
 static GLXFBConfig choose_fbconfig(const GLConfig *gl)
 {
     glx_load();
@@ -500,7 +514,7 @@ static GLXFBConfig choose_fbconfig(const GLConfig *gl)
         GLX_DRAWABLE_TYPE, GLX_WINDOW_BIT,
         GLX_RENDER_TYPE, GLX_RGBA_BIT,
         GLX_X_VISUAL_TYPE, GLX_TRUE_COLOR,
-        GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, 8,
+        GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, GLX_ALPHA_SIZE, gl->alpha ? 8 : 0,
         GLX_DEPTH_SIZE, 24, GLX_STENCIL_SIZE, 8,
         GLX_DOUBLEBUFFER, True,
         GLX_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
@@ -513,10 +527,25 @@ static GLXFBConfig choose_fbconfig(const GLConfig *gl)
     {
         if (configs)
             XFree(configs);
-        error_set("no framebuffer configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        error_set("no framebuffer configuration with %s, depth 24, stencil 8 and %d samples", gl->alpha ? "RGBA8" : "RGB8",
+                  gl->msaa);
         return NULL;
     }
     GLXFBConfig chosen = configs[0];
+    int best = 0;
+    for (int i = 0; i < count; i++)
+    {
+        XVisualInfo *vi = glXGetVisualFromFBConfig(g.dpy, configs[i]);
+        if (!vi)
+            continue;
+        const int score = visual_score(vi, gl);
+        XFree(vi);
+        if (score > best)
+        {
+            best = score;
+            chosen = configs[i];
+        }
+    }
     XFree(configs);
     return chosen;
 }
@@ -657,19 +686,20 @@ static EGLConfig egl_choose_config(const GLConfig *gl, XVisualInfo **out_vi)
     const EGLint attribs[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, renderable,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, gl->alpha ? 8 : 0,
         EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
         EGL_SAMPLE_BUFFERS, gl->msaa > 0 ? 1 : 0,
         EGL_SAMPLES, gl->msaa > 0 ? gl->msaa : 0,
         EGL_NONE};
-    EGLConfig configs[64];
+    EGLConfig configs[256];
     EGLint count = 0;
-    if (!eglChooseConfig(g.egl, attribs, configs, 64, &count) || count <= 0)
+    if (!eglChooseConfig(g.egl, attribs, configs, 256, &count) || count <= 0)
     {
-        error_set("no EGL configuration with RGBA8, depth 24, stencil 8 and %d samples", gl->msaa);
+        error_set("no EGL configuration with %s, depth 24, stencil 8 and %d samples", gl->alpha ? "RGBA8" : "RGB8", gl->msaa);
         return NULL;
     }
     EGLConfig chosen = NULL;
+    int best = 0;
     for (EGLint i = 0; i < count; i++)
     {
         EGLint id = 0;
@@ -682,14 +712,14 @@ static EGLConfig egl_choose_config(const GLConfig *gl, XVisualInfo **out_vi)
         XVisualInfo *vi = XGetVisualInfo(g.dpy, VisualIDMask | VisualScreenMask, &tmpl, &n);
         if (!vi || n <= 0)
             continue;
-        if (vi->class == TrueColor && (!*out_vi || (vi->depth == DefaultDepth(g.dpy, g.screen) && (*out_vi)->depth != vi->depth)))
+        const int score = visual_score(vi, gl);
+        if (vi->class == TrueColor && score > best)
         {
             if (*out_vi)
                 XFree(*out_vi);
             *out_vi = vi;
+            best = score;
             chosen = configs[i];
-            if (vi->depth == DefaultDepth(g.dpy, g.screen))
-                break;
         }
         else
             XFree(vi);
@@ -1755,17 +1785,83 @@ static int hit_cursor_for(HitTestResult r)
     }
 }
 
+/* A fixed size is said to the window manager as equal limits. */
+static bool can_maximize(BackendWindow *b)
+{
+    XSizeHints hints;
+    long supplied;
+    if (!XGetWMNormalHints(g.dpy, b->win, &hints, &supplied))
+        return true;
+    return !((hints.flags & PMinSize) && (hints.flags & PMaxSize) && hints.min_width == hints.max_width &&
+             hints.min_height == hints.max_height);
+}
+
+static bool wm_supports(Atom what)
+{
+    Atom type;
+    int format;
+    unsigned long count = 0, rest;
+    unsigned char *data = NULL;
+    bool found = false;
+    if (XGetWindowProperty(g.dpy, g.root, XInternAtom(g.dpy, "_NET_SUPPORTED", False), 0, 4096, False, XA_ATOM, &type,
+                           &format, &count, &rest, &data) == Success &&
+        data && type == XA_ATOM && format == 32)
+        for (unsigned long i = 0; i < count && !found; i++)
+            found = ((Atom *)data)[i] == what;
+    if (data)
+        XFree(data);
+    return found;
+}
+
+/* The window menu, at the pointer. False when the window manager has no way to be asked for it. */
+static bool show_window_menu(BackendWindow *b, const XEvent *ev)
+{
+    Atom show = XInternAtom(g.dpy, "_GTK_SHOW_WINDOW_MENU", False);
+    if (!wm_supports(show))
+        return false;
+    XUngrabPointer(g.dpy, CurrentTime);
+    XEvent m;
+    memset(&m, 0, sizeof m);
+    m.xclient.type = ClientMessage;
+    m.xclient.window = b->win;
+    m.xclient.message_type = show;
+    m.xclient.format = 32;
+    m.xclient.data.l[0] = 2; /* the core pointer */
+    m.xclient.data.l[1] = ev->xbutton.x_root;
+    m.xclient.data.l[2] = ev->xbutton.y_root;
+    XSendEvent(g.dpy, g.root, False, SubstructureNotifyMask | SubstructureRedirectMask, &m);
+    XFlush(g.dpy);
+    return true;
+}
+
 /* Returns true when the press was taken by the window manager. A press that came
    from XSendEvent is consumed too but not forwarded: it is not a real button
    press, and the window manager would wait for a release that never comes. */
 static bool hit_press(BackendWindow *b, const XEvent *ev)
 {
-    if (!b->hit_cb || ev->xbutton.button != Button1)
+    if (!b->hit_cb || (ev->xbutton.button != Button1 && ev->xbutton.button != Button3))
         return false;
     HitTestResult r = b->hit_cb(b->hit_w, ev->xbutton.x, ev->xbutton.y, b->hit_user);
+    if (ev->xbutton.button == Button3)
+    {
+        title_click_cancel(&b->title_click);
+        return b->hit_menu = r == HIT_DRAG && show_window_menu(b, ev);
+    }
+    if (r != HIT_DRAG)
+        title_click_cancel(&b->title_click);
     if (r == HIT_NORMAL)
         return false;
     b->hit_press = true;
+    if (r == HIT_DRAG && title_click_press(&b->title_click, (uint32_t)ev->xbutton.time, ev->xbutton.x, ev->xbutton.y) &&
+        can_maximize(b))
+    {
+        if (b->maximized)
+            backend_restore(b);
+        else
+            backend_maximize(b);
+        XFlush(g.dpy);
+        return true;
+    }
     if (ev->xbutton.send_event)
         return true;
 
@@ -2244,7 +2340,10 @@ static void process_event(BackendWindow *b, XEvent *ev)
     case ButtonPress:
         /* A new press means the one the window manager took (a title-bar drag) is over, whether or not the release
            ever came back to this window: the flag must not swallow the release of this one. */
-        b->hit_press = false;
+        if (ev->xbutton.button == Button1)
+            b->hit_press = false;
+        else if (ev->xbutton.button == Button3)
+            b->hit_menu = false;
         if (hit_press(b, ev))
             break;
         handle_button(b, ev, true);
@@ -2253,6 +2352,11 @@ static void process_event(BackendWindow *b, XEvent *ev)
         if (b->hit_press && ev->xbutton.button == Button1)
         {
             b->hit_press = false; /* the release of a press the window manager took */
+            break;
+        }
+        if (b->hit_menu && ev->xbutton.button == Button3)
+        {
+            b->hit_menu = false;
             break;
         }
         handle_button(b, ev, false);
@@ -2666,6 +2770,23 @@ static void handle_xi_touch(BackendWindow *b, const XIDeviceEvent *de)
    a lost release is believed 0.3 s after the server first says so, and is then found within 0.1 s of that. */
 #define STUCK_KEY_INTERVAL 0.1
 
+static Bool see_key_event(Display *display, XEvent *ev, XPointer found)
+{
+    (void)display;
+    if (ev->type == KeyPress || ev->type == KeyRelease)
+        *(bool *)found = true;
+    return False;
+}
+
+static bool key_event_waiting(void)
+{
+    XPending(g.dpy);
+    bool found = false;
+    XEvent ev;
+    XCheckIfEvent(g.dpy, &ev, see_key_event, (XPointer)&found);
+    return found;
+}
+
 static void sync_stuck_keys(BackendWindow *b)
 {
     if (!b->focused)
@@ -2673,7 +2794,7 @@ static void sync_stuck_keys(BackendWindow *b)
     bool any = false;
     for (int kc = 0; kc < 256 && !any; kc++)
         any = b->kc_down[kc];
-    if (!any || XPending(g.dpy))
+    if (!any || key_event_waiting())
         return;
     double asked = time_seconds();
     if (asked < b->stuck_next)
@@ -2681,7 +2802,7 @@ static void sync_stuck_keys(BackendWindow *b)
 
     char keymap[32];
     XQueryKeymap(g.dpy, keymap);
-    if (XPending(g.dpy)) /* something came in during the round trip: look again next frame */
+    if (key_event_waiting()) /* something came in during the round trip: look again next frame */
         return;
     b->stuck_next = asked + STUCK_KEY_INTERVAL;
 
