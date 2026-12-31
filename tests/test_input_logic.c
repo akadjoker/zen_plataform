@@ -291,6 +291,28 @@ static void test_mouse_back_to_system(PlatformWindow *w)
     DELTA(w, 1, 2);
 }
 
+static void test_mouse_new_finger(PlatformWindow *w)
+{
+    fake_real_touch(w, 1, 100, 120, TOUCH_DOWN);
+    DELTA(w, 0, 0);
+    fake_real_touch(w, 1, 130, 125, TOUCH_MOVE);
+    DELTA(w, 30, 5);
+    fake_real_touch(w, 1, 130, 125, TOUCH_UP);
+    DELTA(w, 0, 0);
+    fake_real_touch(w, 2, 600, 400, TOUCH_DOWN);
+    DELTA(w, 0, 0);
+    CHECK(mouse_x(w) == 600 && mouse_y(w) == 400);
+    fake_real_touch(w, 3, 50, 50, TOUCH_DOWN);
+    DELTA(w, 0, 0);
+    fake_real_touch(w, 2, 604, 397, TOUCH_MOVE);
+    DELTA(w, 4, -3);
+    fake_real_touch(w, 2, 610, 397, TOUCH_MOVE);
+    fake_real_touch(w, 2, 610, 397, TOUCH_UP);
+    fake_real_touch(w, 3, 50, 50, TOUCH_UP);
+    fake_real_touch(w, 4, 10, 10, TOUCH_DOWN);
+    DELTA(w, 6, 0);
+}
+
 static void test_key_mods(PlatformWindow *w)
 {
     window_begin_frame(w);
@@ -426,6 +448,9 @@ int main(void)
     window_destroy(w);
     w = make_window();
     test_mouse_back_to_system(w);
+    window_destroy(w);
+    w = make_window();
+    test_mouse_new_finger(w);
     window_destroy(w);
     w = make_window();
     test_key_mods(w);

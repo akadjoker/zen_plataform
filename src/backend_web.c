@@ -27,6 +27,7 @@
 typedef struct
 {
     bool is_char;
+    bool reanchor;
     Event ev;
     uint32_t cp;
 } WebItem;
@@ -42,6 +43,8 @@ struct BackendWindow
     int css_w, css_h; /* screen coords */
     bool focused, visible;
     int cursor_mode;
+    bool locked;
+    int virt_x, virt_y;
 
     RenderMode render;
     uint32_t *px; /* pixel mode staging buffer (0xAARRGGBB) */
@@ -83,6 +86,7 @@ static void enqueue_event_locked(BackendWindow *b, const Event *ev)
     if (b->pending_count < WEB_PENDING_MAX)
     {
         b->pending[b->pending_count].is_char = false;
+        b->pending[b->pending_count].reanchor = false;
         b->pending[b->pending_count].ev = *ev;
         b->pending_count++;
     }
@@ -93,9 +97,22 @@ static void enqueue_char_locked(BackendWindow *b, uint32_t cp)
     if (b->pending_count < WEB_PENDING_MAX)
     {
         b->pending[b->pending_count].is_char = true;
+        b->pending[b->pending_count].reanchor = false;
         b->pending[b->pending_count].cp = cp;
         b->pending_count++;
     }
+}
+
+static void enqueue_reanchor(BackendWindow *b)
+{
+    web_lock();
+    if (b->pending_count < WEB_PENDING_MAX)
+    {
+        b->pending[b->pending_count].is_char = false;
+        b->pending[b->pending_count].reanchor = true;
+        b->pending_count++;
+    }
+    web_unlock();
 }
 
 static void enqueue_event(BackendWindow *b, const Event *ev)
@@ -424,11 +441,21 @@ EMSCRIPTEN_KEEPALIVE const char *pf_web_copy_text(int cut, int mac)
 static EM_BOOL on_mouse(int type, const EmscriptenMouseEvent *e, void *user)
 {
     BackendWindow *b = user;
+    if (!b->locked)
+    {
+        b->virt_x = (int)e->targetX;
+        b->virt_y = (int)e->targetY;
+    }
+    else if (type == EMSCRIPTEN_EVENT_MOUSEMOVE)
+    {
+        b->virt_x += (int)e->movementX;
+        b->virt_y += (int)e->movementY;
+    }
     if (type == EMSCRIPTEN_EVENT_MOUSEMOVE)
     {
         Event ev = {.type = EVENT_MOUSE_MOVE};
-        ev.data.mouse.x = (int)e->targetX;
-        ev.data.mouse.y = (int)e->targetY;
+        ev.data.mouse.x = b->virt_x;
+        ev.data.mouse.y = b->virt_y;
         ev.data.mouse.dx = (int)e->movementX;
         ev.data.mouse.dy = (int)e->movementY;
         enqueue_event(b, &ev);
@@ -452,10 +479,19 @@ static EM_BOOL on_mouse(int type, const EmscriptenMouseEvent *e, void *user)
         Event ev = {.type = EVENT_MOUSE_BUTTON};
         ev.data.mouse.button = btn;
         ev.data.mouse.down = type == EMSCRIPTEN_EVENT_MOUSEDOWN;
-        ev.data.mouse.x = (int)e->targetX;
-        ev.data.mouse.y = (int)e->targetY;
+        ev.data.mouse.x = b->virt_x;
+        ev.data.mouse.y = b->virt_y;
         enqueue_event(b, &ev);
     }
+    return EM_TRUE;
+}
+
+static EM_BOOL on_pointerlock(int type, const EmscriptenPointerlockChangeEvent *e, void *user)
+{
+    (void)type;
+    BackendWindow *b = user;
+    b->locked = e->isActive;
+    enqueue_reanchor(b);
     return EM_TRUE;
 }
 
@@ -706,6 +742,7 @@ BackendWindow *backend_create(const WindowConfig *cfg)
     emscripten_set_mousedown_callback(CANVAS_TARGET, b, EM_TRUE, on_mouse);
     emscripten_set_mouseup_callback(CANVAS_TARGET, b, EM_TRUE, on_mouse);
     emscripten_set_wheel_callback(CANVAS_TARGET, b, EM_TRUE, on_wheel);
+    emscripten_set_pointerlockchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, b, EM_TRUE, on_pointerlock);
     emscripten_set_focus_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_focus);
     emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_focus);
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_resize);
@@ -758,7 +795,9 @@ void backend_pump_events(BackendWindow *b, Core *core)
     web_unlock();
     for (int i = 0; i < n; i++)
     {
-        if (work[i].is_char)
+        if (work[i].reanchor)
+            core_mouse_reanchor(core);
+        else if (work[i].is_char)
             core_push_char(core, work[i].cp);
         else
             core_push_event(core, &work[i].ev);
@@ -1093,9 +1132,11 @@ void backend_set_always_on_top(BackendWindow *b, bool on)
 
 void backend_set_mouse_pos(BackendWindow *b, int x, int y)
 {
-    (void)b;
-    (void)x;
-    (void)y; /* the browser does not allow warping the pointer */
+    if (b->cursor_mode == MOUSE_MODE_CAPTURED)
+    {
+        b->virt_x = x;
+        b->virt_y = y;
+    }
 }
 
 void backend_set_cursor(BackendWindow *b, int cursor)

@@ -513,6 +513,11 @@ static void push_event(Core *core, const Event *ev)
     }
 }
 
+void core_mouse_reanchor(Core *core)
+{
+    core->in.mouse_anchored = false;
+}
+
 void core_push_event(Core *core, const Event *ev)
 {
     if (!dropped(core, ev->type))
@@ -556,6 +561,7 @@ void core_push_touch(Core *core, TouchPhase phase, int id, float x, float y, flo
     {
         s->primary_active = true;
         s->primary_touch = id;
+        core_mouse_reanchor(core);
         Event m = {.type = EVENT_MOUSE_MOVE};
         m.data.mouse.x = touch_pixel(x);
         m.data.mouse.y = touch_pixel(y);

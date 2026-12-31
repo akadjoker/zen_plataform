@@ -129,6 +129,7 @@ void core_selection_lost(int which);
    injects enters core.c by another way, past this filter. */
 void core_push_event(Core *core, const Event *ev);
 void core_push_char(Core *core, uint32_t codepoint);
+void core_mouse_reanchor(Core *core);
 
 /* ---- platform_wake: what a backend's wait sleeps on besides the OS's own events (core.c) ----
    One object for the life of the process, made at the first use and never closed (a thread may call platform_wake while the
