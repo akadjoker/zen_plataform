@@ -36,6 +36,7 @@ struct BackendWindow
 {
     EMSCRIPTEN_WEBGL_CONTEXT_HANDLE gl;
     Core *core;
+    uintptr_t id; /* what the html5 callbacks get as their user data: see window_of */
 
     WebItem pending[WEB_PENDING_MAX];
     int pending_count;
@@ -53,6 +54,16 @@ struct BackendWindow
 
 /* The browser hands a single canvas, so a single backend window is in play. */
 static BackendWindow *g_active;
+static uintptr_t g_last_id;
+
+/* The window a callback was registered for, or NULL when it is gone. Removing a listener does not take back a callback that
+   PROXY_TO_PTHREAD already queued to the worker (emscripten's do_callback calls it whatever happened since), so a callback gets
+   the window's number, never its address, which a later window can be given again. On another thread than the program's it is
+   called with the lock held, and the window is used only until the lock is let go. */
+static BackendWindow *window_of(void *user)
+{
+    return g_active && g_active->id == (uintptr_t)user ? g_active : NULL;
+}
 
 /* Everything that touches the page (Module.canvas, the document) is MAIN_THREAD_EM_ASM and not EM_ASM: the same thing in a build
    without threads, and in one with the program on a worker (PROXY_TO_PTHREAD) the call goes to the browser's main thread,
@@ -318,10 +329,6 @@ extern int pf_web_altgr(void);
 
 static EM_BOOL on_key(int type, const EmscriptenKeyboardEvent *e, void *user)
 {
-    (void)user;
-    BackendWindow *b = g_active;
-    if (!b)
-        return EM_TRUE;
     const bool down = type == EMSCRIPTEN_EVENT_KEYDOWN;
 
     Event ev = {.type = EVENT_KEY};
@@ -344,6 +351,12 @@ static EM_BOOL on_key(int type, const EmscriptenKeyboardEvent *e, void *user)
     }
 
     web_lock();
+    BackendWindow *b = window_of(user);
+    if (!b)
+    {
+        web_unlock();
+        return EM_TRUE;
+    }
     held_flush_locked(); /* a held paste key goes before any later key */
     if (cmd == WEBKEY_PASTE)
     {
@@ -405,6 +418,8 @@ static void main_tick(void);
 /* One frame now, from inside a browser event handler. Not when a frame is already running (a loop that yields). */
 static bool web_tick_now(void);
 
+static void web_loop_drop(BackendWindow *b);
+
 /* JS: the copy or cut event. Returns the text the application put on the clipboard in answer to the key, in a buffer that
    stays valid until the next call, or NULL when it put none (the browser's clipboard is left alone). */
 EMSCRIPTEN_KEEPALIVE const char *pf_web_copy_text(int cut, int mac)
@@ -440,7 +455,9 @@ EMSCRIPTEN_KEEPALIVE const char *pf_web_copy_text(int cut, int mac)
 
 static EM_BOOL on_mouse(int type, const EmscriptenMouseEvent *e, void *user)
 {
-    BackendWindow *b = user;
+    BackendWindow *b = window_of(user);
+    if (!b)
+        return EM_FALSE;
     if (!b->locked)
     {
         b->virt_x = (int)e->targetX;
@@ -489,7 +506,9 @@ static EM_BOOL on_mouse(int type, const EmscriptenMouseEvent *e, void *user)
 static EM_BOOL on_pointerlock(int type, const EmscriptenPointerlockChangeEvent *e, void *user)
 {
     (void)type;
-    BackendWindow *b = user;
+    BackendWindow *b = window_of(user);
+    if (!b)
+        return EM_FALSE;
     b->locked = e->isActive;
     enqueue_reanchor(b);
     return EM_TRUE;
@@ -498,7 +517,9 @@ static EM_BOOL on_pointerlock(int type, const EmscriptenPointerlockChangeEvent *
 static EM_BOOL on_wheel(int type, const EmscriptenWheelEvent *e, void *user)
 {
     (void)type;
-    BackendWindow *b = user;
+    BackendWindow *b = window_of(user);
+    if (!b)
+        return EM_FALSE;
     Event ev = {.type = EVENT_MOUSE_WHEEL};
     ev.data.wheel.x = e->deltaX > 0 ? -1.0f : e->deltaX < 0 ? 1.0f
                                                             : 0.0f;
@@ -511,7 +532,9 @@ static EM_BOOL on_wheel(int type, const EmscriptenWheelEvent *e, void *user)
 static EM_BOOL on_focus(int type, const EmscriptenFocusEvent *e, void *user)
 {
     (void)e;
-    BackendWindow *b = user;
+    BackendWindow *b = window_of(user);
+    if (!b)
+        return EM_FALSE;
     b->focused = type == EMSCRIPTEN_EVENT_FOCUS;
     Event ev = {.type = EVENT_WINDOW_FOCUS};
     ev.data.focus.gained = b->focused;
@@ -523,7 +546,9 @@ static EM_BOOL on_resize(int type, const EmscriptenUiEvent *e, void *user)
 {
     (void)type;
     (void)e;
-    BackendWindow *b = user;
+    BackendWindow *b = window_of(user);
+    if (!b)
+        return EM_FALSE;
     double css_w, css_h;
     emscripten_get_element_css_size(CANVAS_TARGET, &css_w, &css_h);
     double dpr = emscripten_get_device_pixel_ratio();
@@ -544,25 +569,27 @@ static EM_BOOL on_resize(int type, const EmscriptenUiEvent *e, void *user)
 
 static EM_BOOL on_touch(int type, const EmscriptenTouchEvent *e, void *user)
 {
-    BackendWindow *b = user;
     TouchPhase phase = type == EMSCRIPTEN_EVENT_TOUCHSTART ? TOUCH_DOWN
                        : type == EMSCRIPTEN_EVENT_TOUCHMOVE
                            ? TOUCH_MOVE
                        : type == EMSCRIPTEN_EVENT_TOUCHEND ? TOUCH_UP
                                                            : TOUCH_CANCEL;
+    web_lock();
+    BackendWindow *b = window_of(user);
     for (int i = 0; i < e->numTouches; i++)
     {
         const EmscriptenTouchPoint *t = &e->touches[i];
-        if (!t->isChanged)
+        if (!b || !t->isChanged)
             continue;
         Event ev = {.type = EVENT_TOUCH};
         ev.data.touch.id = t->identifier;
         ev.data.touch.x = (float)t->targetX;
         ev.data.touch.y = (float)t->targetY;
         ev.data.touch.phase = phase;
-        enqueue_event(b, &ev);
+        enqueue_event_locked(b, &ev);
     }
-    return EM_TRUE;
+    web_unlock();
+    return EM_TRUE; /* preventDefault: no scrolling, and no mouse events made up from the touch */
 }
 
 /* ========================================================================== */
@@ -609,13 +636,16 @@ EMSCRIPTEN_KEEPALIVE void pf_web_drop_end(void)
     DropBatch *d = &g_drop_ring[g_drop_next];
     d->n = g_drop_staged;
     g_drop_staged = 0;
-    if (d->n == 0 || !g_active)
-        return;
     Event e = {.type = EVENT_WINDOW_DROP};
     e.data.drop.count = d->n;
     e.data.drop.paths = (const char **)d->paths;
-    enqueue_event(g_active, &e);
-    g_drop_next = (g_drop_next + 1) % WEB_DROP_BATCHES;
+    web_lock();
+    if (d->n > 0 && g_active)
+    {
+        enqueue_event_locked(g_active, &e);
+        g_drop_next = (g_drop_next + 1) % WEB_DROP_BATCHES;
+    }
+    web_unlock();
 }
 
 /* Implemented in web/pf_web.js (a --js-library the platform target adds to the link). */
@@ -661,6 +691,41 @@ static bool web_gl_version(const GLConfig *gl, int *webgl_major)
         return error_set("OpenGL ES %d.%d is not available on the web", major, minor);
     *webgl_major = major == 3 ? 2 : 1;
     return true;
+}
+
+/* Adds the window's html5 listeners, or removes them: one list for both, so that none can be left behind. Only the ones
+   with this window's number go, not what the program itself listens to on the same targets. */
+static void listen(BackendWindow *b, bool on)
+{
+    void *const id = (void *)b->id;
+#define LISTEN(set, target, type, callback, thread)                                                   \
+    do                                                                                                \
+    {                                                                                                 \
+        if (on)                                                                                       \
+            set##_on_thread(target, id, EM_TRUE, callback, thread);                                   \
+        else                                                                                          \
+            emscripten_html5_remove_event_listener(target, id, type, (void *)callback);               \
+    } while (0)
+#define HERE EM_CALLBACK_THREAD_CONTEXT_CALLING_THREAD
+#define PAGE EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD
+    LISTEN(emscripten_set_keydown_callback, EMSCRIPTEN_EVENT_TARGET_WINDOW, EMSCRIPTEN_EVENT_KEYDOWN, on_key, PAGE);
+    LISTEN(emscripten_set_keyup_callback, EMSCRIPTEN_EVENT_TARGET_WINDOW, EMSCRIPTEN_EVENT_KEYUP, on_key, PAGE);
+    LISTEN(emscripten_set_mousemove_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_MOUSEMOVE, on_mouse, HERE);
+    LISTEN(emscripten_set_mousedown_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_MOUSEDOWN, on_mouse, HERE);
+    LISTEN(emscripten_set_mouseup_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_MOUSEUP, on_mouse, HERE);
+    LISTEN(emscripten_set_wheel_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_WHEEL, on_wheel, HERE);
+    LISTEN(emscripten_set_pointerlockchange_callback, EMSCRIPTEN_EVENT_TARGET_DOCUMENT, EMSCRIPTEN_EVENT_POINTERLOCKCHANGE,
+           on_pointerlock, HERE);
+    LISTEN(emscripten_set_focus_callback, EMSCRIPTEN_EVENT_TARGET_WINDOW, EMSCRIPTEN_EVENT_FOCUS, on_focus, HERE);
+    LISTEN(emscripten_set_blur_callback, EMSCRIPTEN_EVENT_TARGET_WINDOW, EMSCRIPTEN_EVENT_BLUR, on_focus, HERE);
+    LISTEN(emscripten_set_resize_callback, EMSCRIPTEN_EVENT_TARGET_WINDOW, EMSCRIPTEN_EVENT_RESIZE, on_resize, HERE);
+    LISTEN(emscripten_set_touchstart_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_TOUCHSTART, on_touch, PAGE);
+    LISTEN(emscripten_set_touchmove_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_TOUCHMOVE, on_touch, PAGE);
+    LISTEN(emscripten_set_touchend_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_TOUCHEND, on_touch, PAGE);
+    LISTEN(emscripten_set_touchcancel_callback, CANVAS_TARGET, EMSCRIPTEN_EVENT_TOUCHCANCEL, on_touch, PAGE);
+#undef LISTEN
+#undef HERE
+#undef PAGE
 }
 
 BackendWindow *backend_create(const WindowConfig *cfg)
@@ -730,29 +795,17 @@ BackendWindow *backend_create(const WindowConfig *cfg)
     b->visible = true;
     b->cursor_mode = MOUSE_MODE_NORMAL;
 
-    /* The clipboard listeners go first: the AltGr mark and the focus guard they install must see an event before the
-       callbacks below. The key callbacks are called on the browser's main thread, as the event happens, and their answer
-       (preventDefault or not) is the browser's: a callback called back on another thread could not give it. */
-    pf_web_install_clipboard();
-    emscripten_set_keydown_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_key,
-                                              EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD);
-    emscripten_set_keyup_callback_on_thread(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_key,
-                                            EM_CALLBACK_THREAD_CONTEXT_MAIN_RUNTIME_THREAD);
-    emscripten_set_mousemove_callback(CANVAS_TARGET, b, EM_TRUE, on_mouse);
-    emscripten_set_mousedown_callback(CANVAS_TARGET, b, EM_TRUE, on_mouse);
-    emscripten_set_mouseup_callback(CANVAS_TARGET, b, EM_TRUE, on_mouse);
-    emscripten_set_wheel_callback(CANVAS_TARGET, b, EM_TRUE, on_wheel);
-    emscripten_set_pointerlockchange_callback(EMSCRIPTEN_EVENT_TARGET_DOCUMENT, b, EM_TRUE, on_pointerlock);
-    emscripten_set_focus_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_focus);
-    emscripten_set_blur_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_focus);
-    emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, b, EM_TRUE, on_resize);
-    emscripten_set_touchstart_callback(CANVAS_TARGET, b, EM_TRUE, on_touch);
-    emscripten_set_touchmove_callback(CANVAS_TARGET, b, EM_TRUE, on_touch);
-    emscripten_set_touchend_callback(CANVAS_TARGET, b, EM_TRUE, on_touch);
-    emscripten_set_touchcancel_callback(CANVAS_TARGET, b, EM_TRUE, on_touch);
-
-    pf_web_install_drop();
+    b->id = ++g_last_id;
+    web_lock();
     g_active = b;
+    web_unlock();
+
+    /* The clipboard listeners go first: the AltGr mark and the focus guard they install must see an event before the
+       callbacks below. The key and touch callbacks are called on the browser's main thread, as the event happens, and their
+       answer (preventDefault or not) is the browser's: a callback called back on another thread could not give it. */
+    pf_web_install_clipboard();
+    listen(b, true);
+    pf_web_install_drop();
     return b;
 }
 
@@ -760,6 +813,10 @@ void backend_destroy(BackendWindow *b)
 {
     if (!b)
         return;
+    listen(b, false);
+    web_loop_drop(b);
+    if (b->cursor_mode != MOUSE_MODE_NORMAL) /* also takes back a lock asked for and not yet granted */
+        backend_set_mouse_mode(b, MOUSE_MODE_NORMAL);
     if (b->gl > 0)
         emscripten_webgl_destroy_context(b->gl);
     free(b->px);
@@ -841,6 +898,7 @@ void backend_swap(BackendWindow *b)
 
 typedef struct
 {
+    BackendWindow *b;
     PlatformWindow *w;
     FrameCallback frame;
     void *user;
@@ -865,6 +923,15 @@ static void main_tick(void)
         emscripten_cancel_main_loop();
 }
 
+/* The window the loop runs for is going: the loop keeps its PlatformWindow, so it ends with it. */
+static void web_loop_drop(BackendWindow *b)
+{
+    if (g_loop.b != b)
+        return;
+    memset(&g_loop, 0, sizeof g_loop);
+    emscripten_cancel_main_loop();
+}
+
 static bool web_tick_now(void)
 {
     if (g_in_tick || !g_loop.frame || !g_loop.w)
@@ -875,7 +942,7 @@ static bool web_tick_now(void)
 
 void backend_run(BackendWindow *b, PlatformWindow *w, FrameCallback frame, void *user)
 {
-    (void)b;
+    g_loop.b = b;
     g_loop.w = w;
     g_loop.frame = frame;
     g_loop.user = user;

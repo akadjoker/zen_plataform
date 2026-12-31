@@ -151,8 +151,13 @@ mergeInto(LibraryManager.library, {
   },
 
   pf_web_install_drop__proxy: 'sync',
-  pf_web_install_drop__deps: ['$stringToNewUTF8', '$FS'],
+  $pfDrop: {},
+  pf_web_install_drop__deps: ['$pfDrop', '$stringToNewUTF8', '$FS'],
   pf_web_install_drop: function() {
+    // one set of listeners for the page's life: a later window would hear every drop twice
+    if (pfDrop.installed)
+      return;
+    pfDrop.installed = true;
     // the whole page takes part, so a file dropped beside the canvas is not opened by the browser
     var c = window;
     var capture = true;
