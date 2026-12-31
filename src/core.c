@@ -428,6 +428,12 @@ static void push_event(Core *core, const Event *ev)
         snprintf(s->composition, sizeof s->composition, "%s", ev->data.edit.text);
         break;
     case EVENT_MOUSE_MOVE:
+        if (!s->mouse_anchored)
+        {
+            s->mouse_px += ev->data.mouse.x - ev->data.mouse.dx - s->mouse_x;
+            s->mouse_py += ev->data.mouse.y - ev->data.mouse.dy - s->mouse_y;
+            s->mouse_anchored = true;
+        }
         s->mouse_x = ev->data.mouse.x;
         s->mouse_y = ev->data.mouse.y;
         if (s->mouse_touch && s->mouse_touch_down)
@@ -480,7 +486,18 @@ static void push_event(Core *core, const Event *ev)
             s->gesture.height = (float)ev->data.resize.h;
         }
         break;
+    case EVENT_WINDOW_ENTER:
+    {
+        bool held = false;
+        for (int b = 0; b < MOUSE_BUTTON_MAX; b++)
+            held = held || s->mouse_down[b];
+        if (!held)
+            s->mouse_anchored = false;
+        break;
+    }
     case EVENT_WINDOW_FOCUS:
+        if (s->mouse_captured)
+            s->mouse_anchored = false;
         if (let_go)
         {
             memset(s->key_down, 0, sizeof s->key_down);
@@ -725,6 +742,8 @@ void window_set_input_source(PlatformWindow *w, InputSource source)
         inject_add(w, &e);
     }
     w->core.in.source = source;
+    if (source == INPUT_SOURCE_SYSTEM)
+        w->core.in.mouse_anchored = false;
 }
 
 InputSource window_get_input_source(PlatformWindow *w)
@@ -2116,6 +2135,12 @@ void mouse_set_mode(PlatformWindow *w, int mode)
 {
     if (!w)
         return;
+    bool captured = mode == MOUSE_MODE_CAPTURED;
+    if (captured != w->core.in.mouse_captured)
+    {
+        w->core.in.mouse_captured = captured;
+        w->core.in.mouse_anchored = false;
+    }
     backend_set_mouse_mode(w->b, mode);
 }
 

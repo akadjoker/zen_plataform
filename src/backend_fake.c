@@ -48,6 +48,8 @@ struct BackendWindow
     WindowMode mode;
     int cursor, mouse_mode;
     bool captured;
+    int pointer_x, pointer_y;
+    bool pointer_known;
     bool text_input;
     int ime_rect[4];
     bool decorated;
@@ -145,16 +147,19 @@ static bool fake_types_text(int mods)
 }
 
 /* A pointer move to x, y: captured, the X11 backend says by how much the pointer moved (a free pointer's events carry no step) */
-static Event move_event(const BackendWindow *b, const Core *core, int x, int y)
+static Event move_event(BackendWindow *b, int x, int y)
 {
     Event e = {.type = EVENT_MOUSE_MOVE};
     e.data.mouse.x = x;
     e.data.mouse.y = y;
-    if (b->mouse_mode == MOUSE_MODE_CAPTURED)
+    if (b->mouse_mode == MOUSE_MODE_CAPTURED && b->pointer_known)
     {
-        e.data.mouse.dx = x - core->in.mouse_x;
-        e.data.mouse.dy = y - core->in.mouse_y;
+        e.data.mouse.dx = x - b->pointer_x;
+        e.data.mouse.dy = y - b->pointer_y;
     }
+    b->pointer_x = x;
+    b->pointer_y = y;
+    b->pointer_known = true;
     return e;
 }
 
@@ -177,7 +182,7 @@ void backend_pump_events(BackendWindow *b, Core *core)
             {
                 if (ev.data.mouse.x != core->in.mouse_x || ev.data.mouse.y != core->in.mouse_y)
                 {
-                    Event m = move_event(b, core, ev.data.mouse.x, ev.data.mouse.y);
+                    Event m = move_event(b, ev.data.mouse.x, ev.data.mouse.y);
                     core_push_event(core, &m);
                 }
             }
@@ -187,7 +192,7 @@ void backend_pump_events(BackendWindow *b, Core *core)
                 ev.data.mouse.y = core->in.mouse_y;
             }
             if (it->fill & FILL_MOVE)
-                ev = move_event(b, core, ev.data.mouse.x, ev.data.mouse.y);
+                ev = move_event(b, ev.data.mouse.x, ev.data.mouse.y);
             if ((it->fill & FILL_SIZE) && ev.data.resize.w > 0 && ev.data.resize.h > 0)
             {
                 b->w = ev.data.resize.w;
@@ -421,9 +426,9 @@ void backend_present_pixels(BackendWindow *b)
 
 void backend_set_mouse_pos(BackendWindow *b, int x, int y)
 {
-    (void)b;
-    (void)x;
-    (void)y;
+    b->pointer_x = x;
+    b->pointer_y = y;
+    b->pointer_known = true;
 }
 void backend_set_cursor(BackendWindow *b, int cursor)
 {

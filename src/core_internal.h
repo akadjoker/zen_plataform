@@ -34,6 +34,8 @@ typedef struct
        window_begin_frame, so a program that samples the state once per frame still sees the click. */
     bool mouse_release_pending[MOUSE_BUTTON_MAX];
     int mouse_x, mouse_y, mouse_px, mouse_py;
+    bool mouse_anchored;
+    bool mouse_captured;
     float wheel_x, wheel_y;
 
     int keycode_q[KEYCODE_QUEUE_LEN];

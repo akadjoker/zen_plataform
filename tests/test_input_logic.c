@@ -154,6 +154,143 @@ static void test_mouse_delta(PlatformWindow *w)
     CHECK(dx == 20 && dy == 15);
 }
 
+static void delta_after_frame(PlatformWindow *w, int want_dx, int want_dy, int line)
+{
+    window_begin_frame(w);
+    int dx, dy;
+    mouse_delta(w, &dx, &dy);
+    if (dx == want_dx && dy == want_dy)
+        g_pass++;
+    else
+    {
+        g_fail++;
+        printf("FAIL %s:%d  delta %d,%d, wanted %d,%d\n", __FILE__, line, dx, dy, want_dx, want_dy);
+    }
+}
+
+#define DELTA(w, x, y) delta_after_frame(w, x, y, __LINE__)
+
+static void enter_event(PlatformWindow *w, bool entered)
+{
+    Event e = {.type = EVENT_WINDOW_ENTER};
+    e.data.enter.entered = entered;
+    fake_inject_event(w, &e);
+}
+
+static void focus_event(PlatformWindow *w, bool gained)
+{
+    Event e = {.type = EVENT_WINDOW_FOCUS};
+    e.data.focus.gained = gained;
+    fake_inject_event(w, &e);
+}
+
+static void captured_move(PlatformWindow *w, int x, int y, int dx, int dy)
+{
+    Event e = {.type = EVENT_MOUSE_MOVE};
+    e.data.mouse.x = x;
+    e.data.mouse.y = y;
+    e.data.mouse.dx = dx;
+    e.data.mouse.dy = dy;
+    fake_inject_event(w, &e);
+}
+
+static void test_mouse_first_move(PlatformWindow *w)
+{
+    fake_mouse_move(w, 480, 300);
+    DELTA(w, 0, 0);
+    CHECK(mouse_x(w) == 480 && mouse_y(w) == 300);
+    fake_mouse_move(w, 484, 302);
+    DELTA(w, 4, 2);
+}
+
+static void test_mouse_captured_before_first_move(PlatformWindow *w)
+{
+    mouse_set_mode(w, MOUSE_MODE_CAPTURED);
+    DELTA(w, 0, 0);
+    captured_move(w, 485, 297, 5, -3);
+    DELTA(w, 5, -3);
+    captured_move(w, 492, 299, 7, 2);
+    DELTA(w, 7, 2);
+}
+
+static void test_mouse_mode_changes(PlatformWindow *w)
+{
+    fake_mouse_move(w, 100, 100);
+    DELTA(w, 0, 0);
+    mouse_set_mode(w, MOUSE_MODE_CAPTURED);
+    captured_move(w, 485, 297, 5, -3);
+    captured_move(w, 492, 299, 7, 2);
+    DELTA(w, 12, -1);
+    mouse_set_mode(w, MOUSE_MODE_NORMAL);
+    DELTA(w, 0, 0);
+    fake_mouse_move(w, 240, 160);
+    DELTA(w, 0, 0);
+    fake_mouse_move(w, 246, 161);
+    DELTA(w, 6, 1);
+    mouse_set_mode(w, MOUSE_MODE_HIDDEN);
+    fake_mouse_move(w, 250, 165);
+    DELTA(w, 4, 4);
+    mouse_set_mode(w, MOUSE_MODE_CAPTURED);
+    captured_move(w, 703, 408, 3, 3);
+    DELTA(w, 3, 3);
+    mouse_set_mode(w, MOUSE_MODE_CAPTURED);
+    captured_move(w, 704, 410, 1, 2);
+    DELTA(w, 1, 2);
+}
+
+static void test_mouse_pointer_enters(PlatformWindow *w)
+{
+    enter_event(w, true);
+    fake_mouse_move(w, 700, 500);
+    DELTA(w, 0, 0);
+    enter_event(w, false);
+    DELTA(w, 0, 0);
+    enter_event(w, true);
+    fake_mouse_move(w, 3, 40);
+    DELTA(w, 0, 0);
+    fake_mouse_move(w, 5, 45);
+    DELTA(w, 2, 5);
+
+    fake_mouse_button(w, MOUSE_LEFT, true);
+    DELTA(w, 0, 0);
+    enter_event(w, false);
+    fake_mouse_move(w, -20, 45);
+    DELTA(w, -25, 0);
+    enter_event(w, true);
+    fake_mouse_move(w, 10, 50);
+    DELTA(w, 30, 5);
+    fake_mouse_button(w, MOUSE_LEFT, false);
+    DELTA(w, 0, 0);
+}
+
+static void test_mouse_focus_while_captured(PlatformWindow *w)
+{
+    mouse_set_mode(w, MOUSE_MODE_CAPTURED);
+    captured_move(w, 485, 297, 5, -3);
+    DELTA(w, 5, -3);
+    focus_event(w, false);
+    DELTA(w, 0, 0);
+    fake_mouse_move(w, 20, 30);
+    DELTA(w, 0, 0);
+    focus_event(w, true);
+    captured_move(w, 24, 33, 4, 3);
+    DELTA(w, 4, 3);
+}
+
+static void test_mouse_back_to_system(PlatformWindow *w)
+{
+    window_set_input_source(w, INPUT_SOURCE_MANUAL);
+    window_inject_mouse_move(w, 10, 10);
+    DELTA(w, 0, 0);
+    window_inject_mouse_move(w, 700, 500);
+    DELTA(w, 690, 490);
+    window_set_input_source(w, INPUT_SOURCE_SYSTEM);
+    fake_mouse_move(w, 30, 30);
+    DELTA(w, 0, 0);
+    fake_mouse_move(w, 31, 32);
+    DELTA(w, 1, 2);
+}
+
 static void test_key_mods(PlatformWindow *w)
 {
     window_begin_frame(w);
@@ -271,6 +408,24 @@ int main(void)
     window_destroy(w);
     w = make_window();
     test_mouse_delta(w);
+    window_destroy(w);
+    w = make_window();
+    test_mouse_first_move(w);
+    window_destroy(w);
+    w = make_window();
+    test_mouse_captured_before_first_move(w);
+    window_destroy(w);
+    w = make_window();
+    test_mouse_mode_changes(w);
+    window_destroy(w);
+    w = make_window();
+    test_mouse_pointer_enters(w);
+    window_destroy(w);
+    w = make_window();
+    test_mouse_focus_while_captured(w);
+    window_destroy(w);
+    w = make_window();
+    test_mouse_back_to_system(w);
     window_destroy(w);
     w = make_window();
     test_key_mods(w);

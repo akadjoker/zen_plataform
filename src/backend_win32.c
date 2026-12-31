@@ -918,6 +918,7 @@ static void handle_mouse_move(BackendWindow *b, LPARAM lparam)
         push(b, &enter);
     }
 
+    int dx = 0, dy = 0;
     if (b->cursor_mode == MOUSE_MODE_CAPTURED && b->focused)
     {
         int w, h;
@@ -930,8 +931,10 @@ static void handle_mouse_move(BackendWindow *b, LPARAM lparam)
         int cy = h / 2;
         if (x == cx && y == cy)
             return;
-        b->virtual_x += x - cx;
-        b->virtual_y += y - cy;
+        dx = x - cx;
+        dy = y - cy;
+        b->virtual_x += dx;
+        b->virtual_y += dy;
         x = b->virtual_x;
         y = b->virtual_y;
     }
@@ -946,6 +949,8 @@ static void handle_mouse_move(BackendWindow *b, LPARAM lparam)
     Event e = {.type = EVENT_MOUSE_MOVE};
     e.data.mouse.x = x;
     e.data.mouse.y = y;
+    e.data.mouse.dx = dx;
+    e.data.mouse.dy = dy;
     push(b, &e);
 }
 
