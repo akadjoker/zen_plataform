@@ -1445,6 +1445,8 @@ extern "C"
     /* All from the thread that runs main(). */
     PLATFORM_API void android_set_keep_screen_on(bool on);
     PLATFORM_API void android_move_to_background(void); /* Activity.moveTaskToBack */
+    /* Pixels at the bottom of the window under the soft keyboard; 0 while it is hidden. */
+    PLATFORM_API int android_keyboard_height(void);
     /* A string extra of the intent that started the activity; false when there is none or it does not fit. */
     PLATFORM_API bool android_intent_string(const char *name, char *out, size_t size);
     PLATFORM_API const char *android_data_dir(void);     /* the app's private files */

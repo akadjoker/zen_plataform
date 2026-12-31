@@ -256,7 +256,10 @@ static void egl_term_surface(BackendWindow *b)
 {
     if (!b->has_surface)
         return;
-    eglMakeCurrent(b->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    /* The context stays current with no surface where the driver can (EGL_KHR_surfaceless_context): what the program
+       does before it sleeps (a last frame, textures) then has a context to go to. */
+    if (!eglMakeCurrent(b->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, b->ctx))
+        eglMakeCurrent(b->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroySurface(b->dpy, b->surface);
     b->surface = EGL_NO_SURFACE;
     b->has_surface = false;
@@ -977,6 +980,35 @@ void backend_set_text_input(BackendWindow *b, bool on)
         (*env)->DeleteLocalRef(env, decor);
     if (window)
         (*env)->DeleteLocalRef(env, window);
+}
+
+int android_keyboard_height(void)
+{
+    JNIEnv *env = app_env();
+    if (!env || android_get_device_api_level() < 30 || (*env)->PushLocalFrame(env, 8) != 0)
+        return 0;
+    int height = 0;
+    jobject window = call_object(env, g_app->activity->clazz, "getWindow", "()Landroid/view/Window;");
+    jobject decor = window ? call_object(env, window, "getDecorView", "()Landroid/view/View;") : NULL;
+    jobject insets = decor ? call_object(env, decor, "getRootWindowInsets", "()Landroid/view/WindowInsets;") : NULL;
+    jclass types = insets ? (*env)->FindClass(env, "android/view/WindowInsets$Type") : NULL;
+    jmethodID ime = !jni_failed(env) && types ? (*env)->GetStaticMethodID(env, types, "ime", "()I") : NULL;
+    if (!jni_failed(env) && ime)
+    {
+        const jint which = (*env)->CallStaticIntMethod(env, types, ime);
+        jclass type = (*env)->GetObjectClass(env, insets);
+        jmethodID get = (*env)->GetMethodID(env, type, "getInsets", "(I)Landroid/graphics/Insets;");
+        jobject covered = !jni_failed(env) && get ? (*env)->CallObjectMethod(env, insets, get, which) : NULL;
+        if (!jni_failed(env) && covered)
+        {
+            jclass rect = (*env)->GetObjectClass(env, covered);
+            jfieldID bottom = (*env)->GetFieldID(env, rect, "bottom", "I");
+            if (!jni_failed(env) && bottom)
+                height = (*env)->GetIntField(env, covered, bottom);
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return height;
 }
 
 void backend_set_text_input_rect(BackendWindow *b, int x, int y, int w, int h)
