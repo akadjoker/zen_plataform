@@ -1580,6 +1580,12 @@ void window_text_input_stop(PlatformWindow *w)
     backend_set_text_input(w->b, false);
 }
 
+void window_screen_keyboard(PlatformWindow *w, bool show)
+{
+    if (w)
+        backend_set_text_input(w->b, show);
+}
+
 bool window_text_input_active(PlatformWindow *w)
 {
     if (!w)
