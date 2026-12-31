@@ -371,18 +371,6 @@ static uint32_t bits_rev(uint32_t c, int n)
     return r;
 }
 
-static void put_fixed(BitOut *o, int s)
-{
-    if (s < 144)
-        bo_put(o, bits_rev(0x30u + (uint32_t)s, 8), 8);
-    else if (s < 256)
-        bo_put(o, bits_rev(0x190u + (uint32_t)(s - 144), 9), 9);
-    else if (s < 280)
-        bo_put(o, bits_rev((uint32_t)(s - 256), 7), 7);
-    else
-        bo_put(o, bits_rev(0xC0u + (uint32_t)(s - 280), 8), 8);
-}
-
 static const uint16_t k_len_base[29] = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
                                         31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
 static const uint8_t k_len_extra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
@@ -393,20 +381,228 @@ static const uint16_t k_dist_base[30] = {1,    2,    3,    4,    5,    7,     9,
 static const uint8_t k_dist_extra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
                                          6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
-static void put_match(BitOut *o, int len, int dist)
+#define HUFF_LITS 288
+#define HUFF_DISTS 30
+#define HUFF_BLOCK 32768 /* literals and matches in one block */
+
+/* A literal in `len` with dist 0, or a match. */
+typedef struct
+{
+    uint16_t len, dist;
+} LzToken;
+
+/* Lengths of a Huffman code of n symbols, none above `limit`. Two symbols at least get one, so the code is complete. */
+static void huff_lengths(const uint32_t *freq, int n, int limit, uint8_t *len)
+{
+    uint32_t weight[2 * HUFF_LITS], scaled[HUFF_LITS];
+    int parent[2 * HUFF_LITS], open[HUFF_LITS];
+    int used = 0;
+    for (int i = 0; i < n; i++)
+        used += (scaled[i] = freq[i]) != 0;
+    for (int i = 0; used < 2; i++)
+        if (!scaled[i])
+        {
+            scaled[i] = 1;
+            used++;
+        }
+    for (;;)
+    {
+        int count = 0, nodes = n;
+        for (int i = 0; i < n; i++)
+        {
+            weight[i] = scaled[i];
+            if (scaled[i])
+                open[count++] = i;
+        }
+        while (count > 1)
+        {
+            int a = 0, b = 1; /* places in `open` of the lightest and the next */
+            if (weight[open[b]] < weight[open[a]])
+            {
+                a = 1;
+                b = 0;
+            }
+            for (int i = 2; i < count; i++)
+                if (weight[open[i]] < weight[open[a]])
+                {
+                    b = a;
+                    a = i;
+                }
+                else if (weight[open[i]] < weight[open[b]])
+                    b = i;
+            weight[nodes] = weight[open[a]] + weight[open[b]];
+            parent[open[a]] = parent[open[b]] = nodes;
+            open[a] = nodes++;
+            open[b] = open[--count];
+        }
+        int longest = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int depth = 0;
+            if (scaled[i])
+                for (int node = i; node != nodes - 1; node = parent[node])
+                    depth++;
+            len[i] = (uint8_t)depth;
+            if (depth > longest)
+                longest = depth;
+        }
+        if (longest <= limit)
+            return;
+        for (int i = 0; i < n; i++) /* flatter counts, shorter codes */
+            if (scaled[i])
+                scaled[i] = (scaled[i] + 1) / 2;
+    }
+}
+
+/* The canonical codes of those lengths, already reversed for bo_put. */
+static void huff_codes(const uint8_t *len, int n, uint16_t *code)
+{
+    uint32_t count[16] = {0}, next[16] = {0};
+    for (int i = 0; i < n; i++)
+        count[len[i]]++;
+    count[0] = 0;
+    for (int bits = 1; bits < 16; bits++)
+        next[bits] = (next[bits - 1] + count[bits - 1]) << 1;
+    for (int i = 0; i < n; i++)
+        code[i] = len[i] ? (uint16_t)bits_rev(next[len[i]]++, len[i]) : 0;
+}
+
+static int len_code(int len)
 {
     int i = 28;
     while (k_len_base[i] > len)
         i--;
-    put_fixed(o, 257 + i);
-    if (k_len_extra[i])
-        bo_put(o, (uint32_t)(len - k_len_base[i]), k_len_extra[i]);
+    return i;
+}
+
+static int dist_code(int dist)
+{
     int d = 29;
     while (k_dist_base[d] > dist)
         d--;
-    bo_put(o, bits_rev((uint32_t)d, 5), 5);
-    if (k_dist_extra[d])
-        bo_put(o, (uint32_t)(dist - k_dist_base[d]), k_dist_extra[d]);
+    return d;
+}
+
+/* One block, with codes of its own when they and their description take less than the fixed ones. */
+static void put_block(BitOut *o, const LzToken *tokens, int n, bool last)
+{
+    uint32_t lit_freq[HUFF_LITS] = {0}, dist_freq[HUFF_DISTS] = {0};
+    for (int i = 0; i < n; i++)
+        if (tokens[i].dist)
+        {
+            lit_freq[257 + len_code(tokens[i].len)]++;
+            dist_freq[dist_code(tokens[i].dist)]++;
+        }
+        else
+            lit_freq[tokens[i].len]++;
+    lit_freq[256]++;
+
+    uint8_t lit_len[HUFF_LITS], dist_len[HUFF_DISTS], fixed_len[HUFF_LITS];
+    huff_lengths(lit_freq, 286, 15, lit_len);
+    lit_len[286] = lit_len[287] = 0;
+    huff_lengths(dist_freq, HUFF_DISTS, 15, dist_len);
+    int lits = 286, dists = HUFF_DISTS;
+    while (lits > 257 && !lit_len[lits - 1])
+        lits--;
+    while (dists > 1 && !dist_len[dists - 1])
+        dists--;
+
+    /* The lengths of both codes as one run, repeats written short (16, 17, 18). */
+    uint8_t all[HUFF_LITS + HUFF_DISTS], run[HUFF_LITS + HUFF_DISTS], more[HUFF_LITS + HUFF_DISTS];
+    int total = 0, runs = 0;
+    for (int i = 0; i < lits; i++)
+        all[total++] = lit_len[i];
+    for (int i = 0; i < dists; i++)
+        all[total++] = dist_len[i];
+    uint32_t len_freq[19] = {0};
+    for (int i = 0; i < total;)
+    {
+        int same = 1;
+        while (i + same < total && all[i + same] == all[i])
+            same++;
+        int symbol = all[i], extra = 0, step = 1;
+        if (all[i] == 0 && same >= 3)
+        {
+            step = same > 138 ? 138 : same;
+            symbol = step > 10 ? 18 : 17;
+            extra = step - (step > 10 ? 11 : 3);
+        }
+        else if (i > 0 && all[i - 1] == all[i] && same >= 3)
+        {
+            step = same > 6 ? 6 : same;
+            symbol = 16;
+            extra = step - 3;
+        }
+        run[runs] = (uint8_t)symbol;
+        more[runs++] = (uint8_t)extra;
+        len_freq[symbol]++;
+        i += step;
+    }
+    static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    uint8_t len_len[19];
+    huff_lengths(len_freq, 19, 7, len_len);
+    int shown = 19;
+    while (shown > 4 && !len_len[order[shown - 1]])
+        shown--;
+
+    for (int i = 0; i < HUFF_LITS; i++)
+        fixed_len[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+    uint64_t own = 14 + 3u * (uint32_t)shown, fixed = 0;
+    for (int i = 0; i < runs; i++)
+        own += len_len[run[i]] + (run[i] == 16 ? 2u : run[i] == 17 ? 3u : run[i] == 18 ? 7u : 0u);
+    for (int i = 0; i < 286; i++)
+    {
+        own += (uint64_t)lit_freq[i] * lit_len[i];
+        fixed += (uint64_t)lit_freq[i] * fixed_len[i];
+    }
+    for (int i = 0; i < HUFF_DISTS; i++)
+    {
+        own += (uint64_t)dist_freq[i] * dist_len[i];
+        fixed += (uint64_t)dist_freq[i] * 5;
+    }
+
+    uint16_t lit_code[HUFF_LITS], dcode[HUFF_DISTS], len_c[19];
+    bo_put(o, last ? 1 : 0, 1);
+    if (own < fixed)
+    {
+        bo_put(o, 2, 2); /* BTYPE = 10, dynamic Huffman */
+        bo_put(o, (uint32_t)(lits - 257), 5);
+        bo_put(o, (uint32_t)(dists - 1), 5);
+        bo_put(o, (uint32_t)(shown - 4), 4);
+        huff_codes(len_len, 19, len_c);
+        for (int i = 0; i < shown; i++)
+            bo_put(o, len_len[order[i]], 3);
+        for (int i = 0; i < runs; i++)
+        {
+            bo_put(o, len_c[run[i]], len_len[run[i]]);
+            if (run[i] >= 16)
+                bo_put(o, more[i], run[i] == 16 ? 2 : run[i] == 17 ? 3 : 7);
+        }
+    }
+    else
+    {
+        bo_put(o, 1, 2); /* BTYPE = 01, fixed Huffman */
+        memcpy(lit_len, fixed_len, sizeof(lit_len));
+        memset(dist_len, 5, sizeof(dist_len));
+    }
+    huff_codes(lit_len, HUFF_LITS, lit_code);
+    huff_codes(dist_len, HUFF_DISTS, dcode);
+    for (int i = 0; i < n; i++)
+    {
+        if (!tokens[i].dist)
+        {
+            bo_put(o, lit_code[tokens[i].len], lit_len[tokens[i].len]);
+            continue;
+        }
+        int l = len_code(tokens[i].len), d = dist_code(tokens[i].dist);
+        bo_put(o, lit_code[257 + l], lit_len[257 + l]);
+        if (k_len_extra[l])
+            bo_put(o, (uint32_t)(tokens[i].len - k_len_base[l]), k_len_extra[l]);
+        bo_put(o, dcode[d], dist_len[d]);
+        if (k_dist_extra[d])
+            bo_put(o, (uint32_t)(tokens[i].dist - k_dist_base[d]), k_dist_extra[d]);
+    }
+    bo_put(o, lit_code[256], lit_len[256]);
 }
 
 #define LZ_WSIZE 32768
@@ -435,16 +631,56 @@ static uint32_t adler32(const uint8_t *d, size_t n)
     return (b << 16) | a;
 }
 
-/* zlib stream of d[0..n): header, one fixed-Huffman block, Adler-32. NULL when out of memory. */
+/* The longest earlier copy of d[i..] in the window, 0 when there is none of 3 bytes. */
+static int lz_match(const uint8_t *d, size_t n, size_t i, const int32_t *head, const int32_t *prev, int *dist)
+{
+    int best = 0;
+    if (i + 3 > n)
+        return 0;
+    size_t maxl = n - i < 258 ? n - i : 258;
+    int32_t j = head[lz_hash(d + i)];
+    for (int chain = LZ_CHAIN; j >= 0 && i - (size_t)j <= LZ_WSIZE && chain; chain--)
+    {
+        const uint8_t *a = d + i, *b = d + j;
+        size_t l = 0;
+        while (l < maxl && a[l] == b[l])
+            l++;
+        if ((int)l > best)
+        {
+            best = (int)l;
+            *dist = (int)(i - (size_t)j);
+            if (l == maxl)
+                break;
+        }
+        int32_t nj = prev[j & (LZ_WSIZE - 1)];
+        if (nj >= j) /* a slot overwritten by a newer position: the chain ends here */
+            break;
+        j = nj;
+    }
+    return best >= 3 ? best : 0;
+}
+
+static void lz_insert(const uint8_t *d, size_t n, size_t i, int32_t *head, int32_t *prev)
+{
+    if (i + 3 > n)
+        return;
+    uint32_t h = lz_hash(d + i);
+    prev[i & (LZ_WSIZE - 1)] = head[h];
+    head[h] = (int32_t)i;
+}
+
+/* zlib stream of d[0..n): header, Huffman blocks, Adler-32. NULL when out of memory. */
 static uint8_t *zlib_deflate(const uint8_t *d, size_t n, size_t *out_len)
 {
     int32_t *head = malloc(sizeof(int32_t) * LZ_HSIZE);
     int32_t *prev = malloc(sizeof(int32_t) * LZ_WSIZE);
+    LzToken *tokens = malloc(sizeof(LzToken) * HUFF_BLOCK);
     BitOut o = {0};
-    if (!head || !prev)
+    if (!head || !prev || !tokens)
     {
         free(head);
         free(prev);
+        free(tokens);
         return NULL;
     }
     for (size_t i = 0; i < LZ_HSIZE; i++)
@@ -452,50 +688,40 @@ static uint8_t *zlib_deflate(const uint8_t *d, size_t n, size_t *out_len)
 
     bo_byte(&o, 0x78);
     bo_byte(&o, 0x01);
-    bo_put(&o, 1, 1); /* BFINAL */
-    bo_put(&o, 1, 2); /* BTYPE = 01, fixed Huffman */
 
     size_t i = 0;
+    int count = 0, len = 0, dist = 0;
+    if (n)
+        len = lz_match(d, n, 0, head, prev, &dist);
     while (i < n && !o.fail)
     {
-        int best = 0, dist = 0;
-        if (i + 3 <= n)
+        if (count == HUFF_BLOCK)
         {
-            size_t maxl = n - i < 258 ? n - i : 258;
-            int32_t j = head[lz_hash(d + i)];
-            for (int chain = LZ_CHAIN; j >= 0 && i - (size_t)j <= LZ_WSIZE && chain; chain--)
-            {
-                const uint8_t *a = d + i, *b = d + j;
-                size_t l = 0;
-                while (l < maxl && a[l] == b[l])
-                    l++;
-                if ((int)l > best)
-                {
-                    best = (int)l;
-                    dist = (int)(i - (size_t)j);
-                    if (l == maxl)
-                        break;
-                }
-                int32_t nj = prev[j & (LZ_WSIZE - 1)];
-                if (nj >= j) /* a slot overwritten by a newer position: the chain ends here */
-                    break;
-                j = nj;
-            }
+            put_block(&o, tokens, count, false);
+            count = 0;
         }
-        size_t step = best >= 3 ? (size_t)best : 1;
-        if (best >= 3)
-            put_match(&o, best, dist);
+        lz_insert(d, n, i, head, prev);
+        /* A longer copy that starts one byte on is worth a literal before it. */
+        int after_dist = 0;
+        int after = i + 1 < n && len < 258 ? lz_match(d, n, i + 1, head, prev, &after_dist) : 0;
+        if (len && after <= len)
+        {
+            tokens[count++] = (LzToken){(uint16_t)len, (uint16_t)dist};
+            for (size_t k = 1; k < (size_t)len; k++)
+                lz_insert(d, n, i + k, head, prev);
+            i += (size_t)len;
+            len = i < n ? lz_match(d, n, i, head, prev, &dist) : 0;
+        }
         else
-            put_fixed(&o, d[i]);
-        for (size_t k = 0; k < step; k++, i++)
-            if (i + 3 <= n)
-            {
-                uint32_t h = lz_hash(d + i);
-                prev[i & (LZ_WSIZE - 1)] = head[h];
-                head[h] = (int32_t)i;
-            }
+        {
+            tokens[count++] = (LzToken){d[i], 0};
+            i++;
+            len = after;
+            dist = after_dist;
+        }
     }
-    put_fixed(&o, 256);
+    put_block(&o, tokens, count, true);
+    free(tokens);
     if (o.nbits)
         bo_put(&o, 0, 8 - o.nbits);
 
