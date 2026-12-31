@@ -1437,6 +1437,21 @@ extern "C"
     PLATFORM_API bool clipboard_set_primary(const char *utf8);
     PLATFORM_API const char *clipboard_get_primary(void);
 
+#ifdef __ANDROID__
+    /* ========================================================================== */
+    /*  Android only                                                              */
+    /* ========================================================================== */
+
+    /* All from the thread that runs main(). */
+    PLATFORM_API void android_set_keep_screen_on(bool on);
+    PLATFORM_API void android_move_to_background(void); /* Activity.moveTaskToBack */
+    /* A string extra of the intent that started the activity; false when there is none or it does not fit. */
+    PLATFORM_API bool android_intent_string(const char *name, char *out, size_t size);
+    PLATFORM_API const char *android_data_dir(void);     /* the app's private files */
+    PLATFORM_API const char *android_external_dir(void); /* its files on shared storage, where adb can write */
+
+#endif
+
     /* ========================================================================== */
     /*  OS / filesystem                                                           */
     /* ========================================================================== */

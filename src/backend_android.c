@@ -19,6 +19,7 @@
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/api-level.h>
+#include <android/window.h>
 #include <EGL/egl.h>
 #include <jni.h>
 
@@ -28,6 +29,11 @@
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "platform", __VA_ARGS__)
 
 static struct android_app *g_app;
+static bool g_attached; /* main()'s thread has a JNIEnv of its own */
+
+static JNIEnv *app_env(void);
+static bool jni_failed(JNIEnv *env);
+static jobject call_object(JNIEnv *env, jobject target, const char *name, const char *signature);
 
 struct BackendWindow
 {
@@ -359,6 +365,34 @@ static void handle_cmd(struct android_app *app, int32_t cmd)
     }
 }
 
+/* The character a key makes, 0 when it makes none. The NDK has no call for it: KeyEvent.getUnicodeChar. */
+static uint32_t key_char(const AInputEvent *ev)
+{
+    JNIEnv *env = app_env();
+    if (!env)
+        return 0;
+    uint32_t made = 0;
+    jclass type = (*env)->FindClass(env, "android/view/KeyEvent");
+    if (!jni_failed(env) && type)
+    {
+        jmethodID init = (*env)->GetMethodID(env, type, "<init>", "(II)V");
+        jmethodID get = (*env)->GetMethodID(env, type, "getUnicodeChar", "(I)I");
+        if (!jni_failed(env) && init && get)
+        {
+            jobject key = (*env)->NewObject(env, type, init, AKeyEvent_getAction(ev), AKeyEvent_getKeyCode(ev));
+            if (!jni_failed(env) && key)
+            {
+                const jint c = (*env)->CallIntMethod(env, key, get, AKeyEvent_getMetaState(ev));
+                if (!jni_failed(env) && c >= 0x20) /* below zero: a combining accent */
+                    made = (uint32_t)c;
+                (*env)->DeleteLocalRef(env, key);
+            }
+        }
+        (*env)->DeleteLocalRef(env, type);
+    }
+    return made;
+}
+
 static int32_t handle_input(struct android_app *app, AInputEvent *ev)
 {
     BackendWindow *b = app->userData;
@@ -369,11 +403,20 @@ static int32_t handle_input(struct android_app *app, AInputEvent *ev)
     if (type == AINPUT_EVENT_TYPE_KEY)
     {
         int32_t action = AKeyEvent_getAction(ev);
+        const int32_t code = AKeyEvent_getKeyCode(ev);
+        if (code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN || code == AKEYCODE_VOLUME_MUTE)
+            return 0; /* the system's */
         Event e = {.type = EVENT_KEY};
         e.data.key.key = translate_key(AKeyEvent_getKeyCode(ev));
         e.data.key.down = action == AKEY_EVENT_ACTION_DOWN;
         e.data.key.repeat = AKeyEvent_getRepeatCount(ev) > 0;
         push_to_core(b, &e);
+        if (e.data.key.down && b->core && !(AKeyEvent_getMetaState(ev) & AMETA_CTRL_ON))
+        {
+            const uint32_t c = key_char(ev);
+            if (c)
+                core_push_char(b->core, c);
+        }
         return 1;
     }
     if (type == AINPUT_EVENT_TYPE_MOTION)
@@ -412,13 +455,10 @@ static int32_t handle_input(struct android_app *app, AInputEvent *ev)
         {
             if (single && (int32_t)i != pidx)
                 continue;
-            Event e = {.type = EVENT_TOUCH};
-            e.data.touch.id = AMotionEvent_getPointerId(ev, i);
-            e.data.touch.x = AMotionEvent_getX(ev, i);
-            e.data.touch.y = AMotionEvent_getY(ev, i);
-            e.data.touch.pressure = AMotionEvent_getPressure(ev, i);
-            e.data.touch.phase = phase;
-            push_to_core(b, &e);
+            /* core_push_touch and not a bare event: it counts the fingers and hands the first one out as the mouse */
+            if (b->core)
+                core_push_touch(b->core, phase, AMotionEvent_getPointerId(ev, i), AMotionEvent_getX(ev, i),
+                                AMotionEvent_getY(ev, i), AMotionEvent_getPressure(ev, i));
         }
         return 1;
     }
@@ -524,6 +564,24 @@ void backend_pump_events(BackendWindow *b, Core *core)
             Event e = {.type = EVENT_WINDOW_CLOSE};
             push_to_core(b, &e);
             break;
+        }
+    }
+    /* A rotation can resize the surface after the last command about it. */
+    if (b->render == RENDER_GL && b->has_surface)
+    {
+        EGLint w = b->width, h = b->height;
+        eglQuerySurface(b->dpy, b->surface, EGL_WIDTH, &w);
+        eglQuerySurface(b->dpy, b->surface, EGL_HEIGHT, &h);
+        if (w != b->width || h != b->height)
+        {
+            b->width = w;
+            b->height = h;
+            Event r = {.type = EVENT_WINDOW_RESIZE};
+            r.data.resize.w = w;
+            r.data.resize.h = h;
+            push_to_core(b, &r);
+            r.type = EVENT_WINDOW_FB_RESIZE;
+            push_to_core(b, &r);
         }
     }
 }
@@ -874,9 +932,51 @@ void backend_set_cursor_image(BackendWindow *b, PlatformCursor *c)
     (void)b, (void)c;
 }
 
+/* The soft keyboard, through InputMethodManager (ANativeActivity_showSoftInput does nothing on many devices). Keys it
+   types arrive as key events; text it only commits (no key for the character) does not reach a NativeActivity. */
 void backend_set_text_input(BackendWindow *b, bool on)
 {
-    (void)b, (void)on;
+    (void)b;
+    JNIEnv *env = app_env();
+    if (!env)
+        return;
+    jobject activity = g_app->activity->clazz;
+    jobject window = call_object(env, activity, "getWindow", "()Landroid/view/Window;");
+    jobject decor = window ? call_object(env, window, "getDecorView", "()Landroid/view/View;") : NULL;
+    jclass type = (*env)->GetObjectClass(env, activity);
+    jmethodID service = (*env)->GetMethodID(env, type, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    (*env)->DeleteLocalRef(env, type);
+    jstring name = (*env)->NewStringUTF(env, "input_method");
+    jobject imm = !jni_failed(env) && service && name ? (*env)->CallObjectMethod(env, activity, service, name) : NULL;
+    if (!jni_failed(env) && imm && decor)
+    {
+        jclass manager = (*env)->GetObjectClass(env, imm);
+        if (on)
+        {
+            jmethodID show = (*env)->GetMethodID(env, manager, "showSoftInput", "(Landroid/view/View;I)Z");
+            if (!jni_failed(env) && show)
+                (*env)->CallBooleanMethod(env, imm, show, decor, 0);
+        }
+        else
+        {
+            jobject token = call_object(env, decor, "getWindowToken", "()Landroid/os/IBinder;");
+            jmethodID hide = (*env)->GetMethodID(env, manager, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z");
+            if (!jni_failed(env) && hide && token)
+                (*env)->CallBooleanMethod(env, imm, hide, token, 0);
+            if (token)
+                (*env)->DeleteLocalRef(env, token);
+        }
+        (*env)->DeleteLocalRef(env, manager);
+    }
+    jni_failed(env);
+    if (imm)
+        (*env)->DeleteLocalRef(env, imm);
+    if (name)
+        (*env)->DeleteLocalRef(env, name);
+    if (decor)
+        (*env)->DeleteLocalRef(env, decor);
+    if (window)
+        (*env)->DeleteLocalRef(env, window);
 }
 
 void backend_set_text_input_rect(BackendWindow *b, int x, int y, int w, int h)
@@ -976,6 +1076,77 @@ const char *os_backend_data_dir(void)
 }
 
 /* ========================================================================== */
+/*  Android only (platform.h)                                                 */
+/* ========================================================================== */
+
+void android_set_keep_screen_on(bool on)
+{
+    if (g_app)
+        ANativeActivity_setWindowFlags(g_app->activity, on ? AWINDOW_FLAG_KEEP_SCREEN_ON : 0,
+                                       on ? 0 : AWINDOW_FLAG_KEEP_SCREEN_ON);
+}
+
+void android_move_to_background(void)
+{
+    JNIEnv *env = app_env();
+    if (!env)
+        return;
+    jobject activity = g_app->activity->clazz;
+    jclass type = (*env)->GetObjectClass(env, activity);
+    jmethodID move = (*env)->GetMethodID(env, type, "moveTaskToBack", "(Z)Z");
+    if (!jni_failed(env) && move)
+        (*env)->CallBooleanMethod(env, activity, move, JNI_TRUE);
+    jni_failed(env);
+    (*env)->DeleteLocalRef(env, type);
+}
+
+bool android_intent_string(const char *name, char *out, size_t size)
+{
+    JNIEnv *env = app_env();
+    if (!env || !name || !out || size == 0)
+        return false;
+    bool found = false;
+    jobject intent = call_object(env, g_app->activity->clazz, "getIntent", "()Landroid/content/Intent;");
+    if (intent)
+    {
+        jclass type = (*env)->GetObjectClass(env, intent);
+        jmethodID get = (*env)->GetMethodID(env, type, "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;");
+        jstring key = (*env)->NewStringUTF(env, name);
+        if (!jni_failed(env) && get && key)
+        {
+            jstring value = (*env)->CallObjectMethod(env, intent, get, key);
+            if (!jni_failed(env) && value)
+            {
+                const char *text = (*env)->GetStringUTFChars(env, value, NULL);
+                if (text && strlen(text) < size)
+                {
+                    memcpy(out, text, strlen(text) + 1);
+                    found = true;
+                }
+                if (text)
+                    (*env)->ReleaseStringUTFChars(env, value, text);
+                (*env)->DeleteLocalRef(env, value);
+            }
+        }
+        if (key)
+            (*env)->DeleteLocalRef(env, key);
+        (*env)->DeleteLocalRef(env, type);
+        (*env)->DeleteLocalRef(env, intent);
+    }
+    return found;
+}
+
+const char *android_data_dir(void)
+{
+    return os_backend_data_dir();
+}
+
+const char *android_external_dir(void)
+{
+    return (g_app && g_app->activity) ? g_app->activity->externalDataPath : NULL;
+}
+
+/* ========================================================================== */
 /*  entry point - the glue calls this; we wire callbacks and run user main()  */
 /* ========================================================================== */
 
@@ -985,6 +1156,20 @@ const char *os_backend_data_dir(void)
  * glue's focus callback is wrapped and the bars are hidden each time the
  * window gains focus (the system shows them again after a dialog or a resume). */
 static void (*g_glue_focus_changed)(ANativeActivity *, int);
+
+static JNIEnv *app_env(void)
+{
+    if (!g_app)
+        return NULL;
+    JavaVM *vm = g_app->activity->vm;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK)
+        return env;
+    if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK)
+        return NULL;
+    g_attached = true;
+    return env;
+}
 
 /* A lookup that failed leaves an exception pending, and no JNI call may follow it. */
 static bool jni_failed(JNIEnv *env)
@@ -1087,6 +1272,24 @@ void android_main(struct android_app *app)
     app->onInputEvent = handle_input;
 
     main();
+
+    /* main() returned by itself: the activity goes too, or its empty window would stay. */
+    if (!app->destroyRequested)
+    {
+        ANativeActivity_finish(app->activity);
+        while (!app->destroyRequested)
+        {
+            int events;
+            struct android_poll_source *source;
+            if (ALooper_pollOnce(-1, NULL, &events, (void **)&source) >= 0 && source)
+                source->process(app, source);
+        }
+    }
+    if (g_attached)
+    {
+        (*app->activity->vm)->DetachCurrentThread(app->activity->vm);
+        g_attached = false;
+    }
 
     __atomic_store_n(&g_app, NULL, __ATOMIC_RELEASE);
 }
