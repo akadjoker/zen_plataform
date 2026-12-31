@@ -1096,6 +1096,9 @@ extern "C"
     PLATFORM_API void window_text_input_start(PlatformWindow *w);
     PLATFORM_API void window_text_input_stop(PlatformWindow *w);
     PLATFORM_API bool window_text_input_active(PlatformWindow *w);
+    /* Only the keyboard of a touch screen, up or down (Android): text input stays on, so the keys of a real keyboard still
+       make text while it is down. */
+    PLATFORM_API void window_screen_keyboard(PlatformWindow *w, bool show);
     /* The rectangle of the text caret in window coordinates: the input method puts its
        candidate list next to it. Call it whenever the caret moves. */
     PLATFORM_API void window_set_text_input_rect(PlatformWindow *w, int x, int y, int width, int height);
