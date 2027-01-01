@@ -490,9 +490,13 @@ static void glx_load(void)
     g.glx_loaded = true;
     g.create_context = (glXCreateContextAttribsARBProc)glXGetProcAddressARB((const GLubyte *)"glXCreateContextAttribsARB");
     g.has_es_profile = glx_has_extension("GLX_EXT_create_context_es2_profile");
-    g.swap_ext = (glXSwapIntervalEXTProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalEXT");
-    g.swap_mesa = (glXSwapIntervalMESAProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalMESA");
-    g.swap_sgi = (glXSwapIntervalSGIProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalSGI");
+    /* A non-null address does not mean the function is supported: only the extension string says so. */
+    if (glx_has_extension("GLX_EXT_swap_control"))
+        g.swap_ext = (glXSwapIntervalEXTProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalEXT");
+    if (glx_has_extension("GLX_MESA_swap_control"))
+        g.swap_mesa = (glXSwapIntervalMESAProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalMESA");
+    if (glx_has_extension("GLX_SGI_swap_control"))
+        g.swap_sgi = (glXSwapIntervalSGIProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalSGI");
 }
 
 /* The compositor blends a window of depth 32 with what is behind it wherever the program leaves alpha below one. A
@@ -1472,8 +1476,8 @@ BackendWindow *backend_create(const WindowConfig *cfg)
             b->pos_y = cy;
         }
     }
-    if (cfg->vsync && b->render == RENDER_GL)
-        backend_set_vsync(b, true);
+    if (b->render == RENDER_GL)
+        backend_set_vsync(b, cfg->vsync); /* the driver's own default is 1 */
     if (cfg->mode != WINDOW_WINDOWED)
         backend_set_mode(b, cfg->mode, target_monitor);
 
@@ -3262,11 +3266,25 @@ void backend_set_vsync(BackendWindow *b, bool on)
         return;
     }
     if (g.swap_ext)
+    {
         g.swap_ext(g.dpy, b->win, interval);
-    else if (g.swap_mesa)
+        return;
+    }
+    /* SGI cannot turn vsync off: it refuses 0. */
+    if (!g.swap_mesa && !(g.swap_sgi && interval > 0))
+        return;
+    /* MESA and SGI act on the current drawable. */
+    GLXContext context = glXGetCurrentContext();
+    GLXDrawable draw = glXGetCurrentDrawable();
+    bool other = draw != b->win;
+    if (other)
+        glXMakeCurrent(g.dpy, b->win, b->glc);
+    if (g.swap_mesa)
         g.swap_mesa((unsigned)interval);
-    else if (g.swap_sgi)
+    else
         g.swap_sgi(interval);
+    if (other)
+        glXMakeCurrent(g.dpy, draw, context);
 }
 
 void *backend_gl_proc_address(const char *name)

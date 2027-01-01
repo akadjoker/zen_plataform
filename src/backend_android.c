@@ -39,6 +39,7 @@ struct BackendWindow
 
     int width, height;
     bool has_surface, focused, visible;
+    bool vsync; /* asked for; every new surface starts at EGL's default of 1 */
     WindowMode mode;
 
     RenderMode render;
@@ -240,6 +241,7 @@ static bool egl_init_surface(BackendWindow *b)
     if (b->surface == EGL_NO_SURFACE)
         return false;
     eglMakeCurrent(b->dpy, b->surface, b->surface, b->ctx);
+    eglSwapInterval(b->dpy, b->vsync ? 1 : 0);
     eglQuerySurface(b->dpy, b->surface, EGL_WIDTH, &b->width);
     eglQuerySurface(b->dpy, b->surface, EGL_HEIGHT, &b->height);
     b->has_surface = true;
@@ -447,6 +449,7 @@ BackendWindow *backend_create(const WindowConfig *cfg)
     if (!b)
         return NULL;
     b->render = cfg->render;
+    b->vsync = cfg->vsync;
     g_app->userData = b;
 
     if (cfg->render == RENDER_GL && !egl_init_context(b, &cfg->gl))
@@ -609,7 +612,8 @@ bool backend_frame_ready(BackendWindow *b)
 
 void backend_set_vsync(BackendWindow *b, bool on)
 {
-    if (b->render == RENDER_GL)
+    b->vsync = on;
+    if (b->render == RENDER_GL && b->has_surface)
         eglSwapInterval(b->dpy, on ? 1 : 0);
 }
 

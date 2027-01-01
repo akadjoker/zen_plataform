@@ -1876,8 +1876,6 @@ void backend_make_current_on(BackendWindow *target, BackendWindow *context)
         wglMakeCurrent(target->hdc, context->glrc);
 }
 
-/* wglSwapIntervalEXT acts on the context that is current on this thread: on a window with no GL context of its own it would
-   change another window's. A window of pixels has none. */
 bool backend_frame_ready(BackendWindow *b)
 {
     (void)b;
@@ -1886,10 +1884,17 @@ bool backend_frame_ready(BackendWindow *b)
 
 void backend_set_vsync(BackendWindow *b, bool on)
 {
-    if (b->render != RENDER_GL || !b->glrc)
+    if (b->render != RENDER_GL || !b->glrc || !g.swap_interval)
         return;
-    if (g.swap_interval && wglGetCurrentContext() == b->glrc)
-        g.swap_interval(on ? 1 : 0);
+    /* wglSwapIntervalEXT acts on what is current on this thread: bind this window for the call. */
+    HGLRC context = wglGetCurrentContext();
+    HDC dc = wglGetCurrentDC();
+    bool other = context != b->glrc || dc != b->hdc;
+    if (other && !wglMakeCurrent(b->hdc, b->glrc))
+        return;
+    g.swap_interval(on ? 1 : 0);
+    if (other)
+        wglMakeCurrent(dc, context);
 }
 
 void *backend_gl_proc_address(const char *name)
@@ -2049,8 +2054,7 @@ BackendWindow *backend_create(const WindowConfig *cfg)
             return NULL;
         }
         wglMakeCurrent(b->hdc, b->glrc);
-        if (cfg->vsync)
-            backend_set_vsync(b, true);
+        backend_set_vsync(b, cfg->vsync); /* the driver's own default is not always 0 */
     }
 
     RegisterTouchWindow(b->hwnd, 0); /* WM_TOUCH instead of the mouse-from-touch conversion */
