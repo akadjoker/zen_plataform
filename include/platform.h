@@ -1094,7 +1094,7 @@ extern "C"
     /* Text and shortcuts. EVENT_CHAR is what the user typed, and a shortcut is not typing: a key pressed while Ctrl or Super
        (Meta: the Windows or the Command key) is held gives its EVENT_KEY, with the modifier in mods, and no EVENT_CHAR. Ctrl+A in a
        text field selects, it does not type an "a"; Ctrl+1, Ctrl+minus, Ctrl+space and Super+a type nothing either. It is the same
-       on X11, Wayland, Windows, the web and the fake backend of the tests (Android makes no text from keys yet). Shift and Alt do not
+       on X11, Wayland, Windows, the web, Android and the fake backend of the tests. Shift and Alt do not
        change it: Shift+a is an "A", and Alt+a is an "a" where the platform makes text of it (Windows sends Alt+letter as a system
        key, which makes none). What still types, whatever the modifiers of the key that finished it:
          - AltGr: what a layout puts on its AltGr level is text. X11 and Wayland keep AltGr apart from Ctrl; Windows and the
@@ -1103,8 +1103,9 @@ extern "C"
          - dead keys and Compose sequences: the character they compose is text. A shortcut in the middle of one is not part
            of it: on Wayland it cancels the sequence (Ctrl+a after a dead acute is a Ctrl+a, not an a-acute); on X11 the input
            method decides.
-         - what an input method commits (EVENT_TEXT_EDIT ends and the text arrives as EVENT_CHAR): X11 and Windows. The web
-           has no input method (a canvas is not an editable element) and the Wayland backend has no text-input protocol yet.
+         - what an input method commits (EVENT_TEXT_EDIT ends and the text arrives as EVENT_CHAR): X11 and Windows. On the
+           web and Android only the on-screen keyboard of window_screen_keyboard is one (a canvas is not editable; on Android
+           it needs android/zen/platform/ZenActivity.java); the Wayland backend has no text-input protocol yet.
        The clipboard shortcuts of the old desktops arrive as the key with its modifier, and make no text: Shift+Insert (paste),
        Ctrl+Insert (copy) and Shift+Delete (cut) are KEY_INSERT and KEY_DELETE with KEYMOD_SHIFT or KEYMOD_CTRL in mods, on every
        platform, to be bound next to Ctrl+V, Ctrl+C and Ctrl+X. */
@@ -1116,9 +1117,16 @@ extern "C"
     PLATFORM_API void window_text_input_start(PlatformWindow *w);
     PLATFORM_API void window_text_input_stop(PlatformWindow *w);
     PLATFORM_API bool window_text_input_active(PlatformWindow *w);
-    /* Only the keyboard of a touch screen, up or down (Android): text input stays on, so the keys of a real keyboard still
-       make text while it is down. */
+    /* Only the keyboard of a touch screen, up or down (Android, the web): text input stays on, so the keys of a real
+       keyboard still make text while it is down. Call it again to bring back a keyboard the user closed. What it types
+       arrives as EVENT_CHAR, KEY_BACKSPACE and KEY_ENTER; a word still being composed is typed as it grows, and corrected
+       with backspaces, so there is no EVENT_TEXT_EDIT. */
     PLATFORM_API void window_screen_keyboard(PlatformWindow *w, bool show);
+    /* Where the text fields are, 4 ints each (x, y, width, height, window coordinates). On the web a tap inside one opens
+       the keyboard within the browser's own touch event: iOS Safari accepts no other. Ignored elsewhere. */
+    PLATFORM_API void window_set_text_input_areas(PlatformWindow *w, const int *xywh, int count);
+    /* Height at the bottom of the window under the on-screen keyboard, window coordinates; 0 while hidden and on desktops. */
+    PLATFORM_API int window_keyboard_height(PlatformWindow *w);
     /* The rectangle of the text caret in window coordinates: the input method puts its
        candidate list next to it. Call it whenever the caret moves. */
     PLATFORM_API void window_set_text_input_rect(PlatformWindow *w, int x, int y, int width, int height);
@@ -1174,6 +1182,8 @@ extern "C"
     /* ========================================================================== */
 
     PLATFORM_API int touch_count(PlatformWindow *w);
+    /* True when the last pointer that went down was a finger, not a mouse. */
+    PLATFORM_API bool touch_is_last_pointer(PlatformWindow *w);
     PLATFORM_API int touch_x(PlatformWindow *w, int index);
     PLATFORM_API int touch_y(PlatformWindow *w, int index);
     PLATFORM_API void touch_position(PlatformWindow *w, int index, float *x, float *y);

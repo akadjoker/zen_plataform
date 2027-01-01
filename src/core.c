@@ -446,6 +446,8 @@ static void push_event(Core *core, const Event *ev)
         {
             if (ev->data.mouse.down)
             {
+                if (!s->synth)
+                    s->last_touch = false;
                 s->mouse_down[b] = true;
                 s->mouse_release_pending[b] = false;
             }
@@ -551,7 +553,10 @@ void core_push_touch(Core *core, TouchPhase phase, int id, float x, float y, flo
     bool down = phase == TOUCH_DOWN;
     bool up = phase == TOUCH_UP || phase == TOUCH_CANCEL;
     if (down)
+    {
         s->real_touch++;
+        s->last_touch = true;
+    }
     else if (up && s->real_touch > 0)
         s->real_touch--;
 
@@ -1582,8 +1587,37 @@ void window_text_input_stop(PlatformWindow *w)
 
 void window_screen_keyboard(PlatformWindow *w, bool show)
 {
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     if (w)
         backend_set_text_input(w->b, show);
+#else
+    (void)w, (void)show; /* a desktop has no keyboard of its own to show, and its input method stays as it is */
+#endif
+}
+
+void window_set_text_input_areas(PlatformWindow *w, const int *xywh, int count)
+{
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+    if (w && (xywh || count <= 0))
+        backend_set_text_input_areas(w->b, xywh, count > 0 ? count : 0);
+#else
+    (void)w, (void)xywh, (void)count;
+#endif
+}
+
+int window_keyboard_height(PlatformWindow *w)
+{
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+    return w ? backend_keyboard_height(w->b) : 0;
+#else
+    (void)w;
+    return 0;
+#endif
+}
+
+bool touch_is_last_pointer(PlatformWindow *w)
+{
+    return w && w->core.in.last_touch;
 }
 
 bool window_text_input_active(PlatformWindow *w)

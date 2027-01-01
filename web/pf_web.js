@@ -27,7 +27,7 @@ mergeInto(LibraryManager.library, {
 
     // a field of the page (an <input> next to the canvas) keeps its own paste, copy and cut
     var otherField = function(t) {
-      return !!t && t.nodeType === 1 && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+      return !!t && t !== Module['pfImeElement'] && t.nodeType === 1 && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
     };
 
     // The browser says whether the keys make AltGr (Ctrl and Alt together on Windows layouts) only through this call,
@@ -148,6 +148,142 @@ mergeInto(LibraryManager.library, {
     _free(ptr);
     if (pfClip.write)
       pfClip.write(text);
+  },
+
+  // ---- on-screen keyboard -------------------------------------------------------------------------------------
+  // A canvas is not editable, so a keyboard only opens for a hidden textarea that has the focus: the way of Godot's web
+  // export (platform/web/js/libs/library_godot_input.js, GodotIME) and of Flutter web's text editing. What the textarea
+  // holds is compared with what was already sent and the difference goes to C as backspaces and characters, so a word being
+  // composed (every Android keyboard, swipe, accents) shows as it is typed: SDL's SDLInputConnection.updateText does the
+  // same on Android. Only on a screen that takes touch; a hardware keyboard keeps going through the key callback.
+  $pfIme__deps: ['$stringToNewUTF8'],
+  $pfIme: {
+    el: null,
+    areas: [],      // where a tap opens the keyboard (CSS px of the canvas)
+    sent: '',
+    composing: false,
+    openedAt: 0,
+    PAD: '\u200B\u200B', // something for a backspace to delete when the textarea is empty
+
+    element: function() {
+      if (pfIme.el)
+        return pfIme.el;
+      var ta = pfIme.el = Module['pfImeElement'] = document.createElement('textarea');
+      var attrs = { autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false', 'aria-label': 'text input' };
+      for (var a in attrs)
+        ta.setAttribute(a, attrs[a]);
+      ta.tabIndex = -1;
+      // 16px: iOS Safari zooms the page when a field with a smaller font takes the focus
+      ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;margin:0;opacity:0;' +
+                         'font-size:16px;resize:none;overflow:hidden;pointer-events:none;';
+      ta.addEventListener('input', pfIme.sync);
+      ta.addEventListener('compositionstart', function() { pfIme.composing = true; });
+      ta.addEventListener('compositionend', function() { pfIme.composing = false; pfIme.sync(); });
+      document.body.appendChild(ta);
+      return ta;
+    },
+
+    reset: function() {
+      var ta = pfIme.el;
+      pfIme.composing = false;
+      ta.value = pfIme.sent = pfIme.PAD;
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    },
+
+    sync: function() {
+      var now = pfIme.el.value;
+      var a = Array.from(pfIme.sent), b = Array.from(now), same = 0;
+      while (same < a.length && same < b.length && a[same] === b[same])
+        same++;
+      pfIme.sent = now;
+      for (var i = same; i < a.length; i++)
+        _pf_web_ime_key(0); // backspace
+      var lines = b.slice(same).join('').replace(/\u200B/g, '').split('\n');
+      for (var j = 0; j < lines.length; j++) {
+        if (j > 0)
+          _pf_web_ime_key(1); // enter
+        if (lines[j])
+          _pf_web_ime_text(stringToNewUTF8(lines[j])); // C frees it
+      }
+      if (!pfIme.composing && (now.length < pfIme.PAD.length || now.length > 256 || lines.length > 1))
+        pfIme.reset();
+    },
+
+    covered: function() {
+      var vv = window.visualViewport;
+      if (!vv || !pfIme.el || document.activeElement !== pfIme.el)
+        return 0;
+      var h = Math.round(window.innerHeight - vv.height * vv.scale - vv.offsetTop);
+      return h > 60 ? h : 0; // less than that is the browser's own bars
+    },
+
+    open: function() {
+      var ta = pfIme.element();
+      // the user closed the keyboard and the focus stayed: only a new focus opens it again. Not while one opened a moment
+      // ago is still sliding in (the tap opens it here, then the program asks for it again).
+      if (document.activeElement === ta && !pfIme.covered() && Date.now() - pfIme.openedAt > 1000)
+        ta.blur();
+      if (document.activeElement !== ta) {
+        ta.focus({ preventScroll: true });
+        pfIme.openedAt = Date.now();
+      }
+      pfIme.reset();
+    },
+
+    // iOS Safari opens the keyboard only for a focus() made inside the touchend handler, before the program has seen the
+    // tap: so the program says beforehand where its text fields are.
+    listen: function() {
+      if (pfIme.listening)
+        return;
+      pfIme.listening = true;
+      var start = null;
+      var canvas = Module['canvas'];
+      canvas.addEventListener('touchstart', function(e) {
+        var t = e.changedTouches[0];
+        start = e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null;
+      }, true);
+      canvas.addEventListener('touchend', function(e) {
+        var t = e.changedTouches[0];
+        if (!start || Math.abs(t.clientX - start.x) > 10 || Math.abs(t.clientY - start.y) > 10)
+          return;
+        var r = canvas.getBoundingClientRect(), x = t.clientX - r.left, y = t.clientY - r.top;
+        for (var i = 0; i < pfIme.areas.length; i++) {
+          var a = pfIme.areas[i];
+          if (x >= a[0] && y >= a[1] && x < a[0] + a[2] && y < a[1] + a[3]) {
+            pfIme.open();
+            return;
+          }
+        }
+      }, true);
+    },
+
+    touchScreen: function() { return navigator.maxTouchPoints > 0 || 'ontouchstart' in window; },
+  },
+
+  pf_web_ime_show__proxy: 'sync',
+  pf_web_ime_show__deps: ['$pfIme'],
+  pf_web_ime_show: function(on) {
+    if (on && pfIme.touchScreen())
+      pfIme.open();
+    else if (!on && pfIme.el)
+      pfIme.el.blur();
+  },
+
+  pf_web_ime_areas__proxy: 'sync',
+  pf_web_ime_areas__deps: ['$pfIme'],
+  pf_web_ime_areas: function(ptr, count) {
+    pfIme.areas = [];
+    for (var i = 0; i < count; i++) {
+      var k = (ptr >> 2) + i * 4;
+      pfIme.areas.push([HEAP32[k], HEAP32[k + 1], HEAP32[k + 2], HEAP32[k + 3]]);
+    }
+    pfIme.listen();
+  },
+
+  pf_web_ime_height__proxy: 'sync',
+  pf_web_ime_height__deps: ['$pfIme'],
+  pf_web_ime_height: function() {
+    return pfIme.covered();
   },
 
   pf_web_install_drop__proxy: 'sync',

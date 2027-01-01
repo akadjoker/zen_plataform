@@ -22,6 +22,7 @@
 #include <android/window.h>
 #include <EGL/egl.h>
 #include <jni.h>
+#include <pthread.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,7 @@ static bool g_attached; /* main()'s thread has a JNIEnv of its own */
 static JNIEnv *app_env(void);
 static bool jni_failed(JNIEnv *env);
 static jobject call_object(JNIEnv *env, jobject target, const char *name, const char *signature);
+static void ime_drain(BackendWindow *b);
 
 struct BackendWindow
 {
@@ -590,6 +592,7 @@ void backend_pump_events(BackendWindow *b, Core *core)
             push_to_core(b, &r);
         }
     }
+    ime_drain(b);
 }
 
 /* ========================================================================== */
@@ -927,8 +930,106 @@ void backend_set_cursor_image(BackendWindow *b, PlatformCursor *c)
     (void)b, (void)c;
 }
 
-/* The soft keyboard, through InputMethodManager (ANativeActivity_showSoftInput does nothing on many devices). Keys it
-   types arrive as key events; text it only commits (no key for the character) does not reach a NativeActivity. */
+/* ---- the soft keyboard ------------------------------------------------------------------------------------- */
+
+/* What android/zen/platform/ZenActivity.java's InputConnection sends, on the Java UI thread, queued for main()'s.
+   An entry is a codepoint, or IME_DELETE. */
+#define IME_DELETE 0x80000000u
+static pthread_mutex_t g_ime_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_ime[1024];
+static int g_ime_count;
+
+static void ime_put_locked(uint32_t v)
+{
+    if (g_ime_count < (int)(sizeof g_ime / sizeof g_ime[0]))
+        g_ime[g_ime_count++] = v;
+}
+
+static void JNICALL ime_text(JNIEnv *env, jclass cls, jint deletes, jstring text)
+{
+    (void)cls;
+    const jsize n = (*env)->GetStringLength(env, text);
+    const jchar *u = (*env)->GetStringChars(env, text, NULL); /* UTF-16 */
+    if (!u)
+        return;
+    pthread_mutex_lock(&g_ime_lock);
+    for (int i = 0; i < deletes; i++)
+        ime_put_locked(IME_DELETE);
+    for (jsize i = 0; i < n; i++)
+    {
+        uint32_t cp = u[i];
+        if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000)
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (u[++i] - 0xDC00);
+        ime_put_locked(cp);
+    }
+    pthread_mutex_unlock(&g_ime_lock);
+    (*env)->ReleaseStringChars(env, text, u);
+    if (g_app && g_app->looper)
+        ALooper_wake(g_app->looper);
+}
+
+/* ZenActivity's keyboard method, with its natives registered the first time; 0 when the activity is a plain
+   NativeActivity. */
+static jmethodID ime_activity(JNIEnv *env)
+{
+    static jmethodID keyboard;
+    static jobject bound; /* the activity they were looked up in */
+    if (bound == g_app->activity->clazz)
+        return keyboard;
+    bound = g_app->activity->clazz;
+    jclass type = (*env)->GetObjectClass(env, bound);
+    keyboard = (*env)->GetMethodID(env, type, "zenKeyboard", "(Z)V");
+    if (jni_failed(env))
+        keyboard = NULL;
+    const JNINativeMethod natives[] = {{"nativeText", "(ILjava/lang/String;)V", (void *)ime_text}};
+    if (keyboard && ((*env)->RegisterNatives(env, type, natives, 1) != JNI_OK || jni_failed(env)))
+        keyboard = NULL;
+    (*env)->DeleteLocalRef(env, type);
+    return keyboard;
+}
+
+/* On main()'s thread. The program reads the keys of a frame before its text, so a deletion that follows text waits for
+   the next frame: the order the keyboard made them in is kept. */
+static void ime_drain(BackendWindow *b)
+{
+    uint32_t take[1024];
+    int n = 0;
+    bool text = false;
+    pthread_mutex_lock(&g_ime_lock);
+    for (; n < g_ime_count; n++)
+    {
+        const bool key = g_ime[n] == IME_DELETE || g_ime[n] == '\n';
+        if (key && text)
+            break;
+        text = text || !key;
+        take[n] = g_ime[n];
+    }
+    g_ime_count -= n;
+    memmove(g_ime, g_ime + n, (size_t)g_ime_count * sizeof g_ime[0]);
+    const bool more = g_ime_count > 0;
+    pthread_mutex_unlock(&g_ime_lock);
+
+    for (int i = 0; i < n && b->core; i++)
+    {
+        if (take[i] == IME_DELETE || take[i] == '\n')
+        {
+            Event e = {.type = EVENT_KEY};
+            e.data.key.key = take[i] == IME_DELETE ? KEY_BACKSPACE : KEY_ENTER;
+            e.data.key.down = true;
+            push_to_core(b, &e);
+            e.data.key.down = false;
+            push_to_core(b, &e);
+        }
+        else
+            core_push_char(b->core, take[i]);
+    }
+    if (more)
+        ALooper_wake(g_app->looper);
+}
+
+/* ZenActivity shows its editable view's keyboard, which delivers accents, composition and swipe typing. A plain
+   NativeActivity goes through InputMethodManager (ANativeActivity_showSoftInput does nothing on many devices): keys
+   arrive as key events, text the keyboard only commits does not reach it. */
 void backend_set_text_input(BackendWindow *b, bool on)
 {
     (void)b;
@@ -936,6 +1037,13 @@ void backend_set_text_input(BackendWindow *b, bool on)
     if (!env)
         return;
     jobject activity = g_app->activity->clazz;
+    const jmethodID keyboard = ime_activity(env);
+    if (keyboard)
+    {
+        (*env)->CallVoidMethod(env, activity, keyboard, (jboolean)on);
+        jni_failed(env);
+        return;
+    }
     jobject window = call_object(env, activity, "getWindow", "()Landroid/view/Window;");
     jobject decor = window ? call_object(env, window, "getDecorView", "()Landroid/view/View;") : NULL;
     jclass type = (*env)->GetObjectClass(env, activity);
@@ -974,6 +1082,12 @@ void backend_set_text_input(BackendWindow *b, bool on)
         (*env)->DeleteLocalRef(env, window);
 }
 
+int backend_keyboard_height(BackendWindow *b)
+{
+    (void)b;
+    return android_keyboard_height();
+}
+
 int android_keyboard_height(void)
 {
     JNIEnv *env = app_env();
@@ -1006,6 +1120,11 @@ int android_keyboard_height(void)
 void backend_set_text_input_rect(BackendWindow *b, int x, int y, int w, int h)
 {
     (void)b, (void)x, (void)y, (void)w, (void)h;
+}
+
+void backend_set_text_input_areas(BackendWindow *b, const int *xywh, int count)
+{
+    (void)b, (void)xywh, (void)count;
 }
 
 void backend_set_mouse_mode(BackendWindow *b, int mode)

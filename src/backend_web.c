@@ -350,6 +350,12 @@ static EM_BOOL on_key(int type, const EmscriptenKeyboardEvent *e, void *user)
             cp = 0;
     }
 
+    /* An on-screen keyboard or a dead key composing in the hidden textarea: the text comes by its input event, which a
+       preventDefault here would stop. */
+    if (e->keyCode == 229 || !strcmp(e->key, "Unidentified") || !strcmp(e->key, "Process") ||
+        (!strcmp(e->key, "Dead") && MAIN_THREAD_EM_ASM_INT({ return document.activeElement === Module['pfImeElement'] ? 1 : 0; })))
+        return EM_FALSE;
+
     web_lock();
     BackendWindow *b = window_of(user);
     if (!b)
@@ -856,6 +862,9 @@ void backend_pump_events(BackendWindow *b, Core *core)
             core_mouse_reanchor(core);
         else if (work[i].is_char)
             core_push_char(core, work[i].cp);
+        else if (work[i].ev.type == EVENT_TOUCH) /* the core also makes the first finger the mouse */
+            core_push_touch(core, work[i].ev.data.touch.phase, work[i].ev.data.touch.id, work[i].ev.data.touch.x,
+                            work[i].ev.data.touch.y, work[i].ev.data.touch.pressure);
         else
             core_push_event(core, &work[i].ev);
     }
@@ -1289,9 +1298,59 @@ void backend_set_cursor_image(BackendWindow *b, PlatformCursor *c)
     (void)b, (void)c;
 }
 
+/* The on-screen keyboard: web/pf_web.js has the hidden textarea that opens it. */
+extern void pf_web_ime_show(int on);
+extern void pf_web_ime_areas(const int *xywh, int count);
+extern int pf_web_ime_height(void);
+
 void backend_set_text_input(BackendWindow *b, bool on)
 {
-    (void)b, (void)on;
+    (void)b;
+    pf_web_ime_show(on);
+}
+
+void backend_set_text_input_areas(BackendWindow *b, const int *xywh, int count)
+{
+    (void)b;
+    pf_web_ime_areas(xywh, count);
+}
+
+int backend_keyboard_height(BackendWindow *b)
+{
+    (void)b;
+    return pf_web_ime_height();
+}
+
+/* JS: what the keyboard typed, a malloc'd UTF-8 string (taken over here). */
+EMSCRIPTEN_KEEPALIVE void pf_web_ime_text(char *text)
+{
+    web_lock();
+    if (g_active)
+    {
+        held_flush_locked();
+        for (const char *s = text; *s;)
+        {
+            char one[5] = {0}; /* decode_one_codepoint takes a string that holds one */
+            int len = 0;
+            do
+                one[len++] = *s++;
+            while (len < 4 && (*s & 0xC0) == 0x80);
+            const uint32_t cp = decode_one_codepoint(one);
+            if (cp >= 0x20 && cp != 0x7F)
+                enqueue_char_locked(g_active, cp);
+        }
+    }
+    web_unlock();
+    free(text);
+}
+
+/* JS: a deletion (0) or a new line (1) made by the keyboard. */
+EMSCRIPTEN_KEEPALIVE void pf_web_ime_key(int key)
+{
+    web_lock();
+    if (g_active)
+        synth_key_locked(key == 0 ? KEY_BACKSPACE : KEY_ENTER, 0);
+    web_unlock();
 }
 
 void backend_set_text_input_rect(BackendWindow *b, int x, int y, int w, int h)

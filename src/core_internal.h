@@ -76,6 +76,7 @@ typedef struct
     int primary_touch;    /* the id of the finger acting as the mouse */
     bool primary_active;
     bool synth;           /* core_push_touch is pushing its own mouse events */
+    bool last_touch;      /* the last button that went down was a finger's */
     bool mouse_touch;      /* left button emulates one finger */
     bool mouse_touch_down; /* ... and that finger is down now */
 
