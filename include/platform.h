@@ -486,7 +486,8 @@ extern "C"
        connection (rare; the ones in use go through the connection); another thread of the program that reads the X
        connection itself (a GL or Vulkan driver may take events off it while it waits for its own reply) can leave events in a
        queue while the socket is quiet: call platform_wake after it, or wait with a timeout. On the web there is nothing to
-       sleep on (the browser calls the frame): it returns true at once. On Android it sleeps in the looper (events, wake).
+       sleep on (the browser calls the frame): it returns true at once. On Android it sleeps in the looper (events, wake);
+       with background_work on and no surface the sleep is 33 ms at most.
        Call it from the thread that drives the windows, not from an event hook, a hit test or a live callback. Before
        platform_init succeeds or after platform_shutdown it sleeps on the wake alone (true only if woken).
 
@@ -1488,6 +1489,39 @@ extern "C"
     PLATFORM_API int storage_shared_roots(char *out, size_t size);
     /* The screen does not turn off by itself while on. Android only. */
     PLATFORM_API void screen_keep_on(bool on);
+
+    /* ========================================================================== */
+    /*  Background work                                                           */
+    /* ========================================================================== */
+
+    /* From the thread that runs main(). For work that goes on while another app is in front (a file transfer): Android
+       stops the loop of an app that leaves the screen, and may kill it.
+
+       On: a foreground service of type dataSync with a notification (title and text, UTF-8, NULL is empty; a tap opens
+       the app), a partial wake lock and a Wi-Fi lock. Calling it again while on changes the text. Call it while the app
+       is on the screen: Android 12 and later refuse to start it from the background. The notification needs no
+       permission to keep the work going; without POST_NOTIFICATIONS (Android 13) it is just not in the drawer.
+       Returns whether Android accepted the start; turning it off returns true on Android. If it refuses the service
+       right after that, background_work_active() turns false.
+
+       While it is on and there is no window surface, the loop of window_begin_frame calls keeps turning, about 30 times
+       a second (window_begin_frame waits; platform_wait_events returns false after 33 ms at most), and window_swap shows
+       nothing. With it off, a loop with no surface sleeps until there is one again. app_run_events goes on calling its
+       frame only for events, platform_wake and app_request_frame(_at).
+
+       It also goes off by itself: the app is swiped away from the recent apps, its activity is destroyed, or Android 15
+       reaches the time limit of dataSync services (6 hours in 24 in the background): ask background_work_active().
+       The Wi-Fi lock keeps Wi-Fi out of power save up to Android 13; Android 14 and later honour it only while the app
+       is on the screen.
+
+       Android needs ZenActivity, ZenWorkService and in the manifest the permissions FOREGROUND_SERVICE,
+       FOREGROUND_SERVICE_DATA_SYNC and WAKE_LOCK and, in <application>,
+           <service android:name="zen.platform.ZenWorkService" android:exported="false"
+                    android:foregroundServiceType="dataSync" />
+       Without the service in the manifest, and on every other system, it does nothing and returns false. */
+#define PLATFORM_HAS_BACKGROUND_WORK 1
+    PLATFORM_API bool background_work(bool on, const char *title, const char *text);
+    PLATFORM_API bool background_work_active(void);
 
 #ifdef __ANDROID__
     /* ========================================================================== */

@@ -490,6 +490,15 @@ void screen_keep_on(bool on)
 {
     (void)on;
 }
+bool background_work(bool on, const char *title, const char *text)
+{
+    (void)on, (void)title, (void)text;
+    return false;
+}
+bool background_work_active(void)
+{
+    return false;
+}
 IoStream *os_backend_asset_open(const char *path)
 {
     (void)path;

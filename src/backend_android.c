@@ -27,6 +27,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define BACKGROUND_TURN_NS 33000000 /* about 30 turns a second with background work and no surface */
+
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "platform", __VA_ARGS__)
 
 static struct android_app *g_app;
@@ -48,6 +50,7 @@ struct BackendWindow
     int width, height;
     bool has_surface, focused, visible;
     bool vsync; /* asked for; every new surface starts at EGL's default of 1 */
+    int64_t turn_ns; /* when the last turn without a surface ended (background work) */
     WindowMode mode;
 
     RenderMode render;
@@ -541,6 +544,10 @@ void backend_destroy(BackendWindow *b)
 bool backend_wait_events(int64_t timeout_ns)
 {
     int64_t ms = core_wait_ms(timeout_ns);
+    const BackendWindow *b = g_app ? g_app->userData : NULL;
+    /* background work with no surface: a loop that sleeps here keeps turning */
+    if (b && !b->has_surface && (ms < 0 || ms > BACKGROUND_TURN_NS / 1000000) && background_work_active())
+        ms = BACKGROUND_TURN_NS / 1000000;
     int events = 0;
     void *data = NULL;
     int r = ALooper_pollOnce(ms > 0x7fffffff ? 0x7fffffff : (int)ms, NULL, &events, &data);
@@ -558,12 +565,29 @@ void backend_wake(void)
 void backend_pump_events(BackendWindow *b, Core *core)
 {
     b->core = core;
-    /* Block when there is no surface (backgrounded) instead of spinning. */
+    /* Block when there is no surface (backgrounded) instead of spinning. With background work on, the loop goes on, and
+       no swap paces it: the turn ends BACKGROUND_TURN_NS after the last one, or when a surface is back. */
+    int64_t until = 0;
+    if (!b->has_surface && background_work_active())
+        until = b->turn_ns + BACKGROUND_TURN_NS;
     int timeout = b->has_surface ? 0 : -1;
     int events;
     struct android_poll_source *source;
-    while (ALooper_pollOnce(timeout, NULL, &events, (void **)&source) >= 0)
+    for (;;)
     {
+        if (until)
+        {
+            const int64_t left = until - (int64_t)time_nanos();
+            timeout = b->has_surface || left <= 0 ? 0 : (int)core_wait_ms(left);
+        }
+        const int ident = ALooper_pollOnce(timeout, NULL, &events, (void **)&source);
+        if (ident < 0)
+        {
+            /* a wake or a wait that ran out before the turn's time */
+            if (until && timeout > 0 && ident != ALOOPER_POLL_ERROR)
+                continue;
+            break;
+        }
         if (source)
             source->process(g_app, source);
         timeout = 0;
@@ -574,6 +598,8 @@ void backend_pump_events(BackendWindow *b, Core *core)
             break;
         }
     }
+    if (until)
+        b->turn_ns = (int64_t)time_nanos();
     /* A rotation can resize the surface after the last command about it. */
     if (b->render == RENDER_GL && b->has_surface)
     {
@@ -1294,6 +1320,42 @@ int storage_shared_roots(char *out, size_t size)
     }
     (*env)->DeleteLocalRef(env, roots);
     return count;
+}
+
+bool background_work(bool on, const char *title, const char *text)
+{
+    JNIEnv *env = app_env();
+    if (!env || (*env)->PushLocalFrame(env, 8) != 0)
+        return false;
+    jobject activity = g_app->activity->clazz;
+    jclass type = (*env)->GetObjectClass(env, activity);
+    jmethodID work = (*env)->GetMethodID(env, type, "zenBackgroundWork", "(Z[B[B)Z");
+    bool accepted = false;
+    if (!jni_failed(env) && work)
+    {
+        /* bytes and not NewStringUTF: that one takes Java's modified UTF-8, which a file name in a title may not be */
+        const char *texts[2] = {title ? title : "", text ? text : ""};
+        jbyteArray bytes[2] = {NULL, NULL};
+        for (int i = 0; i < 2 && !jni_failed(env); i++)
+        {
+            const jsize n = (jsize)strlen(texts[i]);
+            bytes[i] = (*env)->NewByteArray(env, n);
+            if (bytes[i])
+                (*env)->SetByteArrayRegion(env, bytes[i], 0, n, (const jbyte *)texts[i]);
+        }
+        if (!jni_failed(env) && bytes[0] && bytes[1])
+        {
+            const jboolean answer = (*env)->CallBooleanMethod(env, activity, work, (jboolean)on, bytes[0], bytes[1]);
+            accepted = !jni_failed(env) && answer;
+        }
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return accepted;
+}
+
+bool background_work_active(void)
+{
+    return activity_ask("zenBackgroundOn");
 }
 
 void android_move_to_background(void)

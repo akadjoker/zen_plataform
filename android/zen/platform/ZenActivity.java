@@ -20,9 +20,11 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 
 /**
- * NativeActivity plus what needs Java: shared storage access, the Wi-Fi multicast lock, and what a soft keyboard needs: a view it can edit. Text that a keyboard only commits (accents, swipe,
+ * NativeActivity plus what needs Java: shared storage access, the Wi-Fi multicast lock, background work
+ * (ZenWorkService), and what a soft keyboard needs: a view it can edit. Text that a keyboard only commits (accents, swipe,
  * suggestions) makes no key event, so a plain NativeActivity never sees it.
  *
  * The way of SDL (android-project, SDLActivity.java and SDLInputConnection.java, SDLDummyEdit): an invisible focusable
@@ -59,7 +61,23 @@ public class ZenActivity extends NativeActivity {
         super.onPause();
     }
 
-    // From main()'s thread, like the two below.
+    // The activity gone, so is the program: nothing is left to do the work.
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        ZenWorkService.work(this, false, "", "");
+    }
+
+    // From main()'s thread, like all the public methods below.
+    public boolean zenBackgroundWork(boolean on, byte[] title, byte[] text) {
+        return ZenWorkService.work(this, on, new String(title, StandardCharsets.UTF_8),
+                new String(text, StandardCharsets.UTF_8));
+    }
+
+    public boolean zenBackgroundOn() {
+        return ZenWorkService.isOn();
+    }
+
     public boolean zenAllFilesGranted() {
         if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
         if (Build.VERSION.SDK_INT >= 23)
