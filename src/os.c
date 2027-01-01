@@ -472,6 +472,24 @@ void dir_list_free(DirList *list)
 
 /* Default OS-backend hooks: no routing. The Android backend overrides these. */
 #if !defined(__ANDROID__)
+bool storage_all_files_granted(void)
+{
+    return true;
+}
+bool storage_all_files_request(void)
+{
+    return false;
+}
+int storage_shared_roots(char *out, size_t size)
+{
+    if (out && size)
+        out[0] = 0;
+    return 0;
+}
+void screen_keep_on(bool on)
+{
+    (void)on;
+}
 IoStream *os_backend_asset_open(const char *path)
 {
     (void)path;

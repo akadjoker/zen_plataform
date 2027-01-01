@@ -1,7 +1,16 @@
 package zen.platform;
 
+import android.Manifest;
 import android.app.NativeActivity;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.view.View;
@@ -10,9 +19,10 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import java.io.File;
 
 /**
- * NativeActivity plus what a soft keyboard needs: a view it can edit. Text that a keyboard only commits (accents, swipe,
+ * NativeActivity plus what needs Java: shared storage access, the Wi-Fi multicast lock, and what a soft keyboard needs: a view it can edit. Text that a keyboard only commits (accents, swipe,
  * suggestions) makes no key event, so a plain NativeActivity never sees it.
  *
  * The way of SDL (android-project, SDLActivity.java and SDLInputConnection.java, SDLDummyEdit): an invisible focusable
@@ -25,6 +35,77 @@ public class ZenActivity extends NativeActivity {
     static native void nativeText(int deletes, String text);
 
     private Edit edit;
+    private WifiManager.MulticastLock multicast;
+
+    // Many phones drop the Wi-Fi broadcasts of other devices without this lock. Held while the app is in front, and
+    // only by an app that asks for the permission.
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (getPackageManager().checkPermission(Manifest.permission.CHANGE_WIFI_MULTICAST_STATE, getPackageName())
+                != PackageManager.PERMISSION_GRANTED) return;
+        if (multicast == null) {
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wifi == null) return;
+            multicast = wifi.createMulticastLock("zen");
+            multicast.setReferenceCounted(false);
+        }
+        multicast.acquire();
+    }
+
+    @Override
+    protected void onPause() {
+        if (multicast != null && multicast.isHeld()) multicast.release();
+        super.onPause();
+    }
+
+    // From main()'s thread, like the two below.
+    public boolean zenAllFilesGranted() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        if (Build.VERSION.SDK_INT >= 23)
+            return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+        return true;
+    }
+
+    public boolean zenAllFilesRequest() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+                return true;
+            } catch (ActivityNotFoundException e) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    return true;
+                } catch (ActivityNotFoundException none) {
+                    return false;
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    requestPermissions(new String[] {Manifest.permission.READ_EXTERNAL_STORAGE,
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+                }
+            });
+            return true;
+        }
+        return false;
+    }
+
+    // The app's directory on each storage is <root>/Android/data/<package>/files.
+    public String zenSharedStorage() {
+        StringBuilder roots = new StringBuilder();
+        for (File dir : getExternalFilesDirs(null)) {
+            if (dir == null) continue; // a card that is not mounted
+            String path = dir.getAbsolutePath();
+            int end = path.indexOf("/Android/");
+            if (end > 0) roots.append(path, 0, end).append('\n');
+        }
+        return roots.toString();
+    }
 
     // From main()'s thread.
     public void zenKeyboard(final boolean show) {

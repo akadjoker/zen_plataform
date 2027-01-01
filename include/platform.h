@@ -1470,6 +1470,25 @@ extern "C"
     PLATFORM_API bool clipboard_set_primary(const char *utf8);
     PLATFORM_API const char *clipboard_get_primary(void);
 
+    /* ========================================================================== */
+    /*  Shared storage and screen                                                 */
+    /* ========================================================================== */
+
+    /* All from the thread that runs main(). For programs that work on the user's own files (a file manager, a sync tool).
+       Android keeps them behind "all files access" (MANAGE_EXTERNAL_STORAGE in the manifest; READ and
+       WRITE_EXTERNAL_STORAGE up to Android 10) and needs ZenActivity for it. Elsewhere there is nothing to ask:
+       granted is true, the request does nothing, and there are no shared storages to list. */
+#define PLATFORM_HAS_SHARED_STORAGE 1
+    PLATFORM_API bool storage_all_files_granted(void);
+    /* Opens the system page (or, up to Android 10, the dialog) where the user grants it; false when nothing was opened.
+       Ask storage_all_files_granted() again when the window gets the focus back. */
+    PLATFORM_API bool storage_all_files_request(void);
+    /* The roots of the shared storages, the internal one first, then SD cards, one per line. Returns how many; out is
+       always terminated, and a root that does not fit whole is left out. */
+    PLATFORM_API int storage_shared_roots(char *out, size_t size);
+    /* The screen does not turn off by itself while on. Android only. */
+    PLATFORM_API void screen_keep_on(bool on);
+
 #ifdef __ANDROID__
     /* ========================================================================== */
     /*  Android only                                                              */

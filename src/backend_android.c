@@ -1229,6 +1229,73 @@ void android_set_keep_screen_on(bool on)
                                        on ? 0 : AWINDOW_FLAG_KEEP_SCREEN_ON);
 }
 
+void screen_keep_on(bool on)
+{
+    android_set_keep_screen_on(on);
+}
+
+/* A ZenActivity method that takes nothing and returns a boolean; false on a plain NativeActivity. */
+static bool activity_ask(const char *name)
+{
+    JNIEnv *env = app_env();
+    if (!env)
+        return false;
+    jobject activity = g_app->activity->clazz;
+    jclass type = (*env)->GetObjectClass(env, activity);
+    jmethodID method = (*env)->GetMethodID(env, type, name, "()Z");
+    (*env)->DeleteLocalRef(env, type);
+    if (jni_failed(env) || !method)
+        return false;
+    const jboolean answer = (*env)->CallBooleanMethod(env, activity, method);
+    return !jni_failed(env) && answer;
+}
+
+bool storage_all_files_granted(void)
+{
+    return activity_ask("zenAllFilesGranted");
+}
+
+bool storage_all_files_request(void)
+{
+    return activity_ask("zenAllFilesRequest");
+}
+
+int storage_shared_roots(char *out, size_t size)
+{
+    if (!out || !size)
+        return 0;
+    out[0] = 0;
+    JNIEnv *env = app_env();
+    if (!env)
+        return 0;
+    jstring roots = call_object(env, g_app->activity->clazz, "zenSharedStorage", "()Ljava/lang/String;");
+    if (!roots)
+        return 0;
+    int count = 0;
+    const char *text = (*env)->GetStringUTFChars(env, roots, NULL);
+    if (text)
+    {
+        size_t used = 0;
+        for (const char *line = text; *line;)
+        {
+            const size_t length = strcspn(line, "\n");
+            if (length && used + (used != 0) + length < size)
+            {
+                if (used)
+                    out[used++] = '\n';
+                memcpy(out + used, line, length);
+                used += length;
+                out[used] = 0;
+                count++;
+            }
+            line += length + (line[length] == '\n');
+        }
+        (*env)->ReleaseStringUTFChars(env, roots, text);
+    }
+    (*env)->DeleteLocalRef(env, roots);
+    return count;
+}
+
 void android_move_to_background(void)
 {
     JNIEnv *env = app_env();
